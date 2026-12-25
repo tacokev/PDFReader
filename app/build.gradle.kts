@@ -1,15 +1,20 @@
 import java.util.Properties
 
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+}
+
 // Release signing details live outside version control; see README.md.
 val signing = Properties().apply {
     val text = providers.fileContents(rootProject.layout.projectDirectory.file("keystore.properties")).asText.orNull
     if (text != null) load(text.reader())
 }
 
-plugins {
-    alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.compose)
-}
+// A side-by-side copy for trying release builds: -PidSuffix=.check, optionally with -PtestVersion and -PtestFeed.
+val idSuffix = providers.gradleProperty("idSuffix").orNull
+val feed = providers.gradleProperty("testFeed").orNull?.takeIf { idSuffix != null }
+    ?: "https://api.github.com/repos/tacokev/PDFReader/releases/latest"
 
 android {
     namespace = "com.example.pdfreader"
@@ -21,8 +26,11 @@ android {
         applicationId = "com.example.pdfreader"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+        providers.gradleProperty("testVersion").orNull?.takeIf { idSuffix != null }?.let { versionName = it; versionCode = 1 }
+        buildConfigField("String", "UPDATE_FEED", "\"$feed\"")
+        manifestPlaceholders["cleartext"] = feed.startsWith("http:").toString()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -45,11 +53,10 @@ android {
             optimization {
                 enable = true
             }
-            // Lets a release build be tried next to an installed one: -PidSuffix=.check
-            providers.gradleProperty("idSuffix").orNull?.let { applicationIdSuffix = it }
+            idSuffix?.let { applicationIdSuffix = it }
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     packaging {
         // C and C++ interfaces of the voice engine; the app only uses the JNI one.
         jniLibs.excludes += setOf("**/libsherpa-onnx-c-api.so", "**/libsherpa-onnx-cxx-api.so")

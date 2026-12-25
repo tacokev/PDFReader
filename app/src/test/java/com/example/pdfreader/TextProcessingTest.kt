@@ -60,4 +60,28 @@ class TextProcessingTest {
         assertEquals(listOf("Title", "Some bold link.", "one", "two"), p.map { it.text })
         assertTrue(p[0].heading)
     }
+
+    private val body = Para("Plenty of ordinary story text goes here. ".repeat(20).trim())
+    private fun chapters(vararg p: Any) = TextProcessing.detectChapters(p.map { it as? Para ?: Para(it as String) })
+
+    @Test fun findsChaptersAndSkipsContentsList() {
+        val c = chapters("Contents", "Chapter 1 ..... 5", "Chapter 2 ..... 19", "Chapter 1", "The Arrival", body, "Chapter 2", body, "Chapter 2 describes the town.", body)
+        assertEquals(listOf("Chapter 1: The Arrival", "Chapter 2"), c.map { it.title })
+        assertEquals(listOf(3, 6), c.map { it.para })
+    }
+
+    @Test fun repeatedHeadingUsesTheRealChapter() {
+        assertEquals(listOf(2, 4), chapters("Chapter One", "Chapter Two", "Chapter One", body, "Chapter Two", body).map { it.para })
+    }
+
+    @Test fun findsNumberedHeadingsButNotLists() {
+        assertEquals(3, chapters("1 Introduction", body, "2 Method", body, "3 Results", body).size)
+        assertEquals(0, chapters("1. Eggs", "2. Milk", "3. Bread", body).size)
+        assertEquals(0, chapters(body, body).size)
+    }
+
+    @Test fun comparesVersions() {
+        assertTrue(Updater.isNewer("1.1", "1.0")); assertTrue(Updater.isNewer("v1.10", "1.9")); assertTrue(Updater.isNewer("2", "1.9.9"))
+        assertEquals(false, Updater.isNewer("1.1", "1.1.0")); assertEquals(false, Updater.isNewer("1.0", "1.1"))
+    }
 }

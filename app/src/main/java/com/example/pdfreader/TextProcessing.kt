@@ -107,6 +107,47 @@ object TextProcessing {
         .replace(Regex("""(\*\*|__|`|~~)"""), "")
         .replace(Regex("""(?<!\w)[*_](\S[^*_]*)[*_](?!\w)"""), "$1")
 
+    private val numeral = """(?:\d{1,3}|[IVXLCivxlc]{1,7}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:[- ]\w+)?)"""
+    private val chapterLine = Regex("""^(?:chapter|part|book|kapitel|chapitre|cap[ií]tulo|capitolo)\s+$numeral(?![\w-])""", RegexOption.IGNORE_CASE)
+    private val namedLine = Regex("""^(?:prologue|epilogue|introduction|preface|foreword|afterword|conclusion|appendix(?:\s+\w)?)$""", RegexOption.IGNORE_CASE)
+    private val numberedLine = Regex("""^(\d{1,2})[.)]?\s+\p{Lu}.{1,58}$""")
+    private val contentsLine = Regex("""(?:\.\s?){3,}\s*\d+$|\D\s\d{1,4}$""")
+
+    /** Finds chapter headings in documents that carry no table of contents of their own. */
+    fun detectChapters(paras: List<Para>): List<Chapter> {
+        val before = IntArray(paras.size + 1).also { a -> paras.forEachIndexed { i, p -> a[i + 1] = a[i] + p.text.length } }
+        fun title(i: Int): String {
+            val t = paras[i].text
+            val head = chapterLine.find(t)?.value ?: return t
+            if (t.length > 90) return head
+            val next = paras.getOrNull(i + 1)?.text
+            val bare = t.length <= head.length + 1
+            return if (bare && next != null && next.length <= 70 && next.last() !in ".!?,;:" && !chapterLine.containsMatchIn(next)) "$head: $next" else t
+        }
+        val named = paras.indices.filter { i ->
+            val t = paras[i].text
+            val m = chapterLine.find(t)
+            if (m == null) namedLine.matches(t)
+            // Prose such as "Chapter 4 describes…" is not a heading; "CHAPTER 4 It was…" is.
+            else (t.length <= 90 && t.last() !in ".,;" && !t.drop(m.value.length).trimStart().let { r -> r.isNotEmpty() && r[0].isLowerCase() }) ||
+                t.substringBefore(' ').let { it.length > 3 && it == it.uppercase() }
+        }.filter { i -> chapterLine.find(paras[i].text)?.let { m -> !contentsLine.containsMatchIn(paras[i].text.drop(m.value.length)) } ?: true }
+        if (named.count { chapterLine.containsMatchIn(paras[it].text) } >= 2) {
+            // A heading can appear again in a contents list or notes; the real one is followed by the most text.
+            val body = named.mapIndexed { n, i -> i to before[named.getOrElse(n + 1) { paras.size }] - before[i] }.toMap()
+            return named.groupBy { (chapterLine.find(paras[it].text)?.value ?: paras[it].text).lowercase() }
+                .map { (_, same) -> same.maxBy { body.getValue(it) } }.sorted().map { Chapter(title(it), it) }
+        }
+        // Otherwise accept headings numbered 1, 2, 3… that are far enough apart not to be a list.
+        val run = ArrayList<Int>()
+        paras.forEachIndexed { i, p ->
+            val n = numberedLine.find(p.text)?.groupValues?.get(1)?.toInt() ?: return@forEachIndexed
+            if (p.text.last() in ".,;:" || contentsLine.containsMatchIn(p.text)) return@forEachIndexed
+            if (n == run.size + 1 && (run.isEmpty() || before[i] - before[run.last()] > 400)) run += i
+        }
+        return if (run.size >= 3) run.map { Chapter(paras[it].text, it) } else emptyList()
+    }
+
     fun sentences(paras: List<Para>, locale: Locale = Locale.ENGLISH): List<Sentence> {
         val it = BreakIterator.getSentenceInstance(locale)
         return paras.flatMapIndexed { p, para -> split(para.text, it).map { r -> Sentence(p, r.first, r.second) } }

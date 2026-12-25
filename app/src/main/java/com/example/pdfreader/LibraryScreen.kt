@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
@@ -33,7 +34,7 @@ private class Adder(val file: () -> Unit, val scan: () -> Unit, val write: () ->
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreen(importing: ImportState, list: LazyListState, onOpen: (String) -> Unit) {
+fun LibraryScreen(importing: ImportState, list: LazyListState, onSettings: () -> Unit, onOpen: (String) -> Unit) {
     val books by Library.books.collectAsStateWithLifecycle()
     val loaded by Library.loaded.collectAsStateWithLifecycle()
     val player by Player.state.collectAsStateWithLifecycle()
@@ -66,7 +67,14 @@ fun LibraryScreen(importing: ImportState, list: LazyListState, onOpen: (String) 
             top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 20.dp,
             bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 120.dp)) {
             item(key = "title") {
-                Text("Listen to anything", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.headlineLarge, color = palette.ink)
+                val update by Updater.state.collectAsStateWithLifecycle()
+                Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Listen to anything", Modifier.weight(1f), style = MaterialTheme.typography.headlineLarge.copy(fontSize = 33.sp), color = palette.ink, maxLines = 1)
+                    Box {
+                        RoundButton(R.drawable.ic_settings, if (update.release != null) "Settings, update available" else "Settings", onClick = onSettings)
+                        if (update.release != null) Box(Modifier.align(Alignment.TopEnd).size(13.dp).clip(CircleShape).background(palette.word))
+                    }
+                }
             }
             item(key = "add") { AddTiles(add) }
             if (importing.message != null) item(key = "import") {

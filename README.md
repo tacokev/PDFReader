@@ -4,8 +4,9 @@ An Android app that reads documents aloud with voices that run entirely on the p
 
 - **Import:** PDF (including scanned pages), EPUB, DOCX, HTML, Markdown, text, photos, pasted text and web links
 - **Voices:** 10 voices and 31 languages, using [Supertonic 3](https://github.com/supertone-inc/supertonic) through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
-- **Reading:** sentence and word highlighting, tap to jump, chapters, original PDF pages
+- **Reading:** sentence and word highlighting; start from any sentence, chapter or PDF page
 - **Playback:** 0.5–3x speed, sleep timer, background playback, lock screen controls
+- **Updates:** checks this repository's releases once a day (can be turned off in Settings) and installs new versions from inside the app
 
 Speech is generated on the device. On first launch the app downloads the voice files once (145 MB, checksum verified) from Hugging Face; after that, reading works offline. It also uses the network to fetch links you add; ML Kit, used for scanned text, may send usage metrics to Google.
 

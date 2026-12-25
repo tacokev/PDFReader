@@ -48,6 +48,9 @@ class Doc(val content: Content, lang: String) {
     fun firstSentence(para: Int) = firstOfPara[para.coerceIn(0, content.paras.size)]
     fun sentencesOf(para: Int) = firstOfPara[para] until firstOfPara[para + 1]
     fun charsFrom(sentence: Int) = charsBefore.last() - charsBefore[sentence.coerceIn(0, sentences.size)]
+    /** First sentence on or after a PDF page, or null when only blank pages follow. */
+    fun firstSentenceOfPage(page: Int) = content.paras.indexOfFirst { it.page >= page }.takeIf { it >= 0 }?.let(::firstSentence)?.takeIf { it < sentences.size }
+    fun pageOf(sentence: Int) = sentences.getOrNull(sentence)?.let { content.paras[it.para].page } ?: 0
     fun chapterOf(para: Int) = content.chapters.indexOfLast { it.para <= para }
 }
 
@@ -123,10 +126,9 @@ object Library {
     fun load(book: Book): Doc {
         val o = JSONObject(File(dir(book.id), "content.json").readText())
         val ps = o.getJSONArray("paras"); val cs = o.getJSONArray("chapters")
-        return Doc(Content(
-            List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } },
-            List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } },
-        ), book.lang)
+        val paras = List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } }
+        val chapters = List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } }
+        return Doc(Content(paras, chapters.ifEmpty { TextProcessing.detectChapters(paras) }), book.lang)
     }
 
     fun change(id: String, edit: (Book) -> Book) {

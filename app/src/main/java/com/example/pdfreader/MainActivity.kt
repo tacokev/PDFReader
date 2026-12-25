@@ -28,6 +28,8 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.update
 
+private const val SETTINGS = "settings"
+
 class MainActivity : ComponentActivity() {
     private var freshStart = false
 
@@ -70,6 +72,7 @@ class MainActivity : ComponentActivity() {
                 Player.state.update { it.copy(error = null) }
             }
         }
+        LaunchedEffect(Unit) { if (freshStart) Updater.checkInBackground(this@MainActivity) }
         // First launch: offer the voices straight away.
         LaunchedEffect(Unit) { if (freshStart && !VoiceModel.state.value.ready) VoiceModel.prompt.value = true }
         BackHandler(open != null) { open = null }
@@ -78,7 +81,11 @@ class MainActivity : ComponentActivity() {
             if (targetState != null) (slideInVertically(rise) { it / 5 } + fadeIn(tween(220))) togetherWith (scaleOut(tween(260), 0.95f) + fadeOut(tween(180)))
             else (scaleIn(tween(260), 0.95f) + fadeIn(tween(220))) togetherWith (slideOutVertically(rise) { it / 5 } + fadeOut(tween(160)))
         }, label = "screen") { id ->
-            if (id == null) LibraryScreen(importing, list) { open = it } else ReaderScreen(id) { open = null }
+            when (id) {
+                null -> LibraryScreen(importing, list, { open = SETTINGS }) { open = it }
+                SETTINGS -> SettingsScreen { open = null }
+                else -> ReaderScreen(id) { open = null }
+            }
         }
         VoiceDownloadSheet()
         importing.error?.let { e ->
