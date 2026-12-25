@@ -1,0 +1,403 @@
+package com.example.pdfreader
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReaderScreen(id: String, onBack: () -> Unit) {
+    val books by Library.books.collectAsStateWithLifecycle()
+    val loaded by Library.loaded.collectAsStateWithLifecycle()
+    val book = books.find { it.id == id }
+    val player by Player.state.collectAsStateWithLifecycle()
+    var failed by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(id, book != null, loaded) {
+        if (book != null) try { Player.open(book) } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            failed = true
+        } else if (loaded) onBack()
+    }
+    val prefs = LocalContext.current.getSharedPreferences("reader", Context.MODE_PRIVATE)
+    var size by remember { mutableFloatStateOf(prefs.getFloat("size", 20f)) }
+    var pages by rememberSaveable(id) { mutableStateOf(false) }
+    var sheet by rememberSaveable { mutableStateOf("") }
+    var panel by remember { mutableStateOf(0.dp) }
+    val density = LocalDensity.current
+    val doc = player.doc.takeIf { player.bookId == id }
+    val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 76.dp
+    val page = palette.page
+
+    Box(Modifier.fillMaxSize().background(page)) {
+        if (doc != null) AnimatedContent(pages, transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), 0.97f)) togetherWith fadeOut(tween(140)) }, label = "view") {
+            if (it) PdfPages(id, doc.sentences.getOrNull(player.sentence)?.let { s -> doc.content.paras[s.para].page } ?: 0, top, panel)
+            else TextPages(doc, player, size, top, panel)
+        } else if (failed) Text("This document couldn't be loaded.", Modifier.align(Alignment.Center), color = palette.muted)
+        else Orb(player.voice, 56.dp, active = true, modifier = Modifier.align(Alignment.Center))
+
+        // Text dissolves under the floating buttons.
+        Box(Modifier.fillMaxWidth().height(top + 12.dp).background(Brush.verticalGradient(0f to page, 0.84f to page, 1f to page.copy(alpha = 0f))))
+        Row(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            RoundButton(R.drawable.ic_back, "Back to library", onClick = onBack)
+            Text(book?.title.orEmpty(), Modifier.weight(1f).padding(horizontal = 14.dp), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall, color = palette.ink)
+            Row(Modifier.floating(CircleShape).height(46.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (book?.kind == "PDF") TopAction({ pages = !pages }) { Text(if (pages) "Text" else "Pages", style = MaterialTheme.typography.titleSmall, color = palette.ink) }
+                TopAction({ sheet = "look" }) { Text("Aa", style = MaterialTheme.typography.titleMedium, color = palette.ink) }
+                if (doc?.content?.chapters?.isNotEmpty() == true) TopAction({ sheet = "chapters" }) { Ico(R.drawable.ic_list, "Chapters", Modifier.size(22.dp)) }
+            }
+        }
+
+        AnimatedVisibility(doc != null, Modifier.align(Alignment.BottomCenter).onSizeChanged { panel = with(density) { it.height.toDp() } },
+            enter = slideInVertically(spring(0.8f, 350f)) { it } + fadeIn(), exit = fadeOut()) {
+            if (doc != null) Controls(doc, player) { sheet = it }
+        }
+    }
+
+    if (sheet.isNotEmpty() && doc != null) ModalBottomSheet({ sheet = "" }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = sheet != "chapters"),
+        containerColor = palette.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
+        when (sheet) {
+            "voice" -> VoiceSheet(player)
+            "speed" -> SpeedSheet(player.speed)
+            "sleep" -> SleepSheet(doc, player) { sheet = "" }
+            "look" -> LookSheet(size, { size = it }) { prefs.edit().putFloat("size", size).apply() }
+            "chapters" -> {
+                val now = doc.sentences.getOrNull(player.sentence)?.let { doc.chapterOf(it.para) } ?: -1
+                LazyColumn(state = rememberLazyListState(maxOf(0, now - 2)), contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp)) {
+                    itemsIndexed(doc.content.chapters) { i, c ->
+                        Row(Modifier.fillMaxWidth().bounce(0.98f) { Player.seekTo(doc.firstSentence(c.para)); sheet = "" }.padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(c.title, Modifier.weight(1f), style = if (i == now) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge, color = palette.ink)
+                            if (i == now) Orb(player.voice, 20.dp, player.playing)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopAction(onClick: () -> Unit, content: @Composable () -> Unit) =
+    Box(Modifier.bounce(0.88f, onClick = onClick).fillMaxHeight().widthIn(min = 40.dp).padding(horizontal = 8.dp), Alignment.Center) { content() }
+
+private fun label(speed: Float) = "%.2f".format(java.util.Locale.ROOT, speed).trimEnd('0').trimEnd('.') + "x"
+
+private fun clock(seconds: Float): String {
+    val s = seconds.toInt()
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%02d:%02d".format(s / 60, s % 60)
+}
+
+private fun left(seconds: Float): String {
+    val m = Math.round(seconds / 60)
+    return when { m >= 60 -> "${m / 60}h ${m % 60}m left"; m >= 1 -> "${m}m left"; else -> "Almost done" }
+}
+
+@Composable
+private fun Controls(doc: Doc, player: PlayState, open: (String) -> Unit) {
+    val last = maxOf(1, doc.sentences.size - 1)
+    var drag by remember(doc) { mutableStateOf<Float?>(null) }
+    val at = drag?.let { (it * last).toInt() } ?: player.sentence
+    val rate = Player.charsPerSecond * player.speed
+    val shape = RoundedCornerShape(topStart = 34.dp, topEnd = 34.dp)
+    Column(Modifier.fillMaxWidth().floating(shape, 24.dp).navigationBarsPadding().padding(horizontal = 24.dp).padding(top = 14.dp, bottom = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(36.dp)) {
+            Box(Modifier.bounce(0.8f) { Player.skip(-1) }.size(52.dp), Alignment.Center) { Ico(R.drawable.ic_previous, "Previous sentence", Modifier.size(28.dp)) }
+            Box(Modifier.bounce(0.85f, onClick = Player::toggle).size(68.dp), Alignment.Center) {
+                if (player.playing && player.buffering) CircularProgressIndicator(Modifier.size(64.dp), palette.ink, 2.5.dp, palette.track)
+                PlayIcon(player.playing, 46.dp)
+            }
+            Box(Modifier.bounce(0.8f) { Player.skip(1) }.size(52.dp), Alignment.Center) { Ico(R.drawable.ic_next, "Next sentence", Modifier.size(28.dp)) }
+        }
+        ThinSlider(drag ?: (player.sentence.toFloat() / last), "Position", onChange = { drag = it }) {
+            drag?.let { Player.seekTo((it * last).toInt()) }; drag = null
+        }
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+            val style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+            val remaining = doc.charsFrom(at) / rate
+            Text(clock((doc.charsFrom(0) - doc.charsFrom(at)) / rate), style = style, color = palette.muted)
+            Text(left(remaining), style = style, color = palette.muted)
+            Text("-" + clock(remaining), style = style, color = palette.muted)
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            Pill(Modifier.widthIn(min = 72.dp), onClick = { open("speed") }) { Text(label(player.speed), style = MaterialTheme.typography.titleSmall, color = palette.ink) }
+            Row(Modifier.bounce { open("voice") }.floating(CircleShape, 8.dp).padding(start = 7.dp, end = 18.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Orb(player.voice, 32.dp, player.playing && !player.buffering)
+                AnimatedContent(Tts.voices[player.voice].name, Modifier.padding(start = 10.dp), transitionSpec = {
+                    (slideInVertically { it / 2 } + fadeIn()) togetherWith (slideOutVertically { -it / 2 } + fadeOut())
+                }, label = "voice") { Text(it, style = MaterialTheme.typography.titleMedium, color = palette.ink) }
+            }
+            Pill(Modifier.widthIn(min = 72.dp), onClick = { open("sleep") }) {
+                val minutes by produceState<Int?>(null, player.sleepAt) {
+                    while (player.sleepAt != null) { value = ((player.sleepAt - SystemClock.elapsedRealtime()) / 60000f).let { kotlin.math.ceil(it).toInt().coerceAtLeast(1) }; delay(5000) }
+                    value = null
+                }
+                Ico(R.drawable.ic_sleep, "Sleep timer", Modifier.size(19.dp))
+                if (minutes != null) Text("${minutes}m", style = MaterialTheme.typography.titleSmall, color = palette.ink)
+                else if (player.sleepAtChapterEnd) Text("Chapter", style = MaterialTheme.typography.titleSmall, color = palette.ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceSheet(player: PlayState) {
+    val previewing by Player.previewing.collectAsStateWithLifecycle()
+    Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 32.dp), Arrangement.spacedBy(10.dp)) {
+        SheetTitle("Voices")
+        Tts.voices.take(5).zip(Tts.voices.drop(5)).forEach { (a, b) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                for (v in listOf(a, b)) {
+                    val on = v.id == player.voice
+                    val color by animateColorAsState(if (on) palette.ink else palette.chip, label = "voice")
+                    Row(Modifier.weight(1f).bounce { Player.setVoice(v.id) }.clip(CircleShape).background(color).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Orb(v.id, 44.dp, previewing == v.id || (on && player.playing))
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(v.name, style = MaterialTheme.typography.titleMedium, color = if (on) palette.page else palette.ink)
+                            Text(v.detail, style = MaterialTheme.typography.bodySmall, color = if (on) palette.page.copy(alpha = 0.7f) else palette.muted)
+                        }
+                        AnimatedVisibility(on, enter = scaleIn(spring(0.5f, 500f)), exit = scaleOut()) { Ico(R.drawable.ic_check, "Selected", Modifier.padding(end = 10.dp).size(20.dp), palette.page) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedSheet(speed: Float) {
+    Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 32.dp)) {
+        SheetTitle("Reading speed: ${label(speed)}")
+        ThinSlider((speed - 0.5f) / 2.5f, "Reading speed", thumb = true, onChange = { Player.setSpeed(Math.round((0.5f + it * 2.5f) * 20) / 20f) }) {}
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), Arrangement.spacedBy(8.dp)) {
+            listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
+                val on = s == speed
+                Box(Modifier.weight(1f).bounce { Player.setSpeed(s) }.clip(CircleShape).background(if (on) palette.ink else palette.chip).height(42.dp), Alignment.Center) {
+                    Text(label(s), style = MaterialTheme.typography.titleSmall, color = if (on) palette.page else palette.ink)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SleepSheet(doc: Doc, player: PlayState, done: () -> Unit) {
+    Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 32.dp)) {
+        SheetTitle("Sleep timer")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val off = player.sleepAt == null && !player.sleepAtChapterEnd
+            Pill(selected = off, onClick = { Player.sleepIn(null); done() }) { Text("Off", style = MaterialTheme.typography.titleSmall, color = if (off) palette.page else palette.ink) }
+            listOf(5, 15, 30, 45, 60).forEach { m -> Pill(onClick = { Player.sleepIn(m); done() }) { Text("$m min", style = MaterialTheme.typography.titleSmall, color = palette.ink) } }
+            val end = player.sleepAtChapterEnd
+            if (doc.content.chapters.isNotEmpty()) Pill(selected = end, onClick = { Player.sleepAtChapterEnd(); done() }) {
+                Text("End of chapter", style = MaterialTheme.typography.titleSmall, color = if (end) palette.page else palette.ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LookSheet(size: Float, onSize: (Float) -> Unit, onDone: () -> Unit) {
+    val ctx = LocalContext.current
+    Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 32.dp)) {
+        SheetTitle("Text size")
+        ThinSlider((size - 14f) / 20f, "Text size", thumb = true, onChange = { onSize(14f + it * 20f) }, onDone = onDone)
+        Text("Appearance", Modifier.padding(top = 20.dp, bottom = 12.dp), style = MaterialTheme.typography.titleLarge, color = palette.ink)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("system" to "Automatic", "light" to "Light", "dark" to "Dark").forEach { (key, name) ->
+                val on = Appearance.mode == key
+                Pill(Modifier.weight(1f), on, { Appearance.set(ctx, key) }) { Text(name, style = MaterialTheme.typography.titleSmall, color = if (on) palette.page else palette.ink, maxLines = 1) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextPages(doc: Doc, player: PlayState, size: Float, top: Dp, bottom: Dp) {
+    val currentPara = doc.sentences.getOrNull(player.sentence)?.para ?: 0
+    val list = rememberLazyListState(currentPara)
+    val dragged by list.interactionSource.collectIsDraggedAsState()
+    var follow by remember { mutableStateOf(true) }
+    var layout by remember { mutableStateOf<Pair<Int, TextLayoutResult>?>(null) }
+    LaunchedEffect(dragged) { if (dragged) follow = false }
+
+    // Keep the sentence being read in view until the reader scrolls away.
+    LaunchedEffect(player.sentence, follow, layout?.first, bottom > 0.dp) {
+        if (!follow) return@LaunchedEffect
+        val s = doc.sentences.getOrNull(player.sentence) ?: return@LaunchedEffect
+        val info = list.layoutInfo
+        val view = info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding
+        val y = layout?.takeIf { it.first == s.para }?.second?.let { l ->
+            l.getLineTop(l.getLineForOffset(s.start.coerceAtMost(l.layoutInput.text.length))).toInt()
+        } ?: 0
+        val offset = info.visibleItemsInfo.find { it.index == s.para }?.let { it.offset + y }
+        if (offset == null || offset < 0 || offset > view * 55 / 100) list.animateScrollToItem(s.para, y - view / 5)
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = top + 8.dp, bottom = bottom + 24.dp)) {
+            itemsIndexed(doc.content.paras) { i, para ->
+                Paragraph(doc, i, para, player.sentence.takeIf { i == currentPara }, size, { layout = i to it }) { follow = true; Player.seekTo(it, play = true) }
+            }
+        }
+        val page = palette.page
+        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(bottom + 72.dp).background(Brush.verticalGradient(listOf(page.copy(alpha = 0f), page))))
+        AnimatedVisibility(!follow, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 16.dp),
+            enter = slideInVertically(spring(0.6f, 450f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+            Box(Modifier.padding(8.dp).bounce { follow = true }.clip(CircleShape).background(palette.ink).padding(horizontal = 18.dp, vertical = 11.dp)) {
+                Text("Back to current sentence", style = MaterialTheme.typography.titleSmall, color = palette.page)
+            }
+        }
+    }
+}
+
+private val RectConverter = TwoWayConverter<Rect, AnimationVector4D>({ AnimationVector4D(it.left, it.top, it.right, it.bottom) }, { Rect(it.v1, it.v2, it.v3, it.v4) })
+
+/** Bounding box of each line's share of characters [start, end). */
+private fun TextLayoutResult.lineRects(start: Int, end: Int): List<Rect> {
+    val length = layoutInput.text.length
+    var e = end.coerceAtMost(length)
+    while (e > start && layoutInput.text[e - 1].isWhitespace()) e--
+    if (e <= start) return emptyList()
+    return (getLineForOffset(start)..getLineForOffset(e - 1)).mapNotNull { line ->
+        val a = maxOf(start, getLineStart(line)); val b = minOf(e, getLineEnd(line, visibleEnd = true))
+        if (b <= a) return@mapNotNull null
+        val first = getBoundingBox(a); val lastBox = getBoundingBox(b - 1)
+        Rect(minOf(first.left, lastBox.left), getLineTop(line), maxOf(first.right, lastBox.right), getLineBottom(line))
+    }
+}
+
+@Composable
+private fun Paragraph(doc: Doc, index: Int, para: Para, active: Int?, size: Float, onLayout: (TextLayoutResult) -> Unit, onTap: (Int) -> Unit) {
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val colors = palette
+    val sentence = active?.let { doc.sentences.getOrNull(it) }?.takeIf { it.para == index }
+    val lines = remember(sentence, layout) { val l = layout; if (sentence == null || l == null) emptyList() else l.lineRects(sentence.start, sentence.end) }
+    val glow = remember { Animatable(0f) }
+    LaunchedEffect(sentence) { if (sentence != null) { glow.snapTo(0.25f); glow.animateTo(1f, tween(260)) } else glow.snapTo(0f) }
+    val word = remember { Animatable(Rect.Zero, RectConverter) }
+
+    // The word marker glides along a line and is only redrawn, never recomposed.
+    LaunchedEffect(sentence, layout) {
+        val l = layout
+        if (sentence == null || l == null) { word.snapTo(Rect.Zero); return@LaunchedEffect }
+        Player.fraction.map { TextProcessing.wordAt(para.text, sentence, it) }.distinctUntilChanged().collect { range ->
+            val r = range?.let { l.lineRects(it.first, it.last + 1).firstOrNull() }
+            if (r == null) word.snapTo(Rect.Zero)
+            else if (word.value.top != r.top) word.snapTo(r)
+            else word.animateTo(r, tween(110, easing = FastOutSlowInEasing))
+        }
+    }
+    LaunchedEffect(active != null, layout) { if (active != null) layout?.let(onLayout) }
+
+    Text(para.text, Modifier.fillMaxWidth().padding(bottom = (size * 0.9f).dp, top = if (para.heading) (size * 0.7f).dp else 0.dp)
+        .drawBehind {
+            val inset = 2.dp.toPx(); val out = 4.dp.toPx(); val r = CornerRadius(6.dp.toPx())
+            for (b in lines) drawRoundRect(colors.sentence, b.topLeft.copy(x = b.left - out, y = b.top + inset),
+                androidx.compose.ui.geometry.Size(b.width + out * 2, b.height - inset * 2), r, alpha = glow.value)
+            val w = word.value
+            if (w.width > 0) drawRoundRect(colors.word, w.topLeft.copy(x = w.left - out, y = w.top + inset),
+                androidx.compose.ui.geometry.Size(w.width + out * 2, w.height - inset * 2), r)
+        }
+        .semantics { onClick("Read from here") { onTap(doc.firstSentence(index)); true } }
+        .pointerInput(doc, index) {
+            detectTapGestures { pos ->
+                val offset = layout?.getOffsetForPosition(pos) ?: return@detectTapGestures
+                val range = doc.sentencesOf(index)
+                if (!range.isEmpty()) onTap(range.firstOrNull { offset < doc.sentences[it].end } ?: range.last)
+            }
+        },
+        style = TextStyle(fontFamily = Inter, fontSize = (if (para.heading) size * 1.25f else size).sp, lineHeight = (size * 1.62f).sp, letterSpacing = (-0.012f).em,
+            fontWeight = if (para.heading) FontWeight.SemiBold else FontWeight.Normal, color = colors.ink),
+        onTextLayout = { layout = it })
+}
+
+private class PdfSource(id: String) {
+    private val lock = Mutex()
+    private val fd = ParcelFileDescriptor.open(Library.pdf(id), ParcelFileDescriptor.MODE_READ_ONLY)
+    private val renderer = PdfRenderer(fd)
+    private var closed = false
+    val count = renderer.pageCount
+    suspend fun page(i: Int, width: Int): Bitmap? = withContext(Dispatchers.IO) {
+        lock.withLock { if (closed) null else runCatching { Importer.render(renderer, i, width) }.getOrNull() }
+    }
+    suspend fun close() = lock.withLock { closed = true; renderer.close(); fd.close() }
+}
+
+@Composable
+private fun PdfPages(id: String, current: Int, top: Dp, bottom: Dp) {
+    val source by produceState<PdfSource?>(null, id) {
+        val s = withContext(Dispatchers.IO) { runCatching { PdfSource(id) }.getOrNull() }
+        value = s
+        try { awaitCancellation() } finally { withContext(NonCancellable) { s?.close() } }
+    }
+    val src = source ?: return
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val width = constraints.maxWidth
+        val target = current.coerceIn(0, maxOf(0, src.count - 1))
+        val list = rememberLazyListState(target)
+        // Turn the page along with the voice.
+        var shown by remember { mutableIntStateOf(target) }
+        LaunchedEffect(target) { if (target != shown) { shown = target; list.animateScrollToItem(target) } }
+        LazyColumn(state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = top + 8.dp, bottom = bottom + 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(src.count) { i ->
+                val bmp by produceState<Bitmap?>(null, i, width) { value = src.page(i, width) }
+                val b = bmp
+                val shape = RoundedCornerShape(12.dp)
+                if (b != null) Image(remember(b) { b.asImageBitmap() }, "Page ${i + 1}", Modifier.fillMaxWidth().floating(shape, 4.dp).clip(shape), contentScale = ContentScale.FillWidth)
+                else Box(Modifier.fillMaxWidth().aspectRatio(0.75f).clip(shape).background(Color.White))
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+# Add project specific R8 rules here.
+# AGP will combine all keep rule files in src/main/keepRules to pass to R8
+#
+# For more details, see
+#   https://d.android.com/r/tools/r8/keep-rules
+
+# If your project uses WebView with JS, uncomment the following
+# and specify the fully qualified class name to the JavaScript interface
+# class:
+#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
+#   public *;
+#}
+# The native voice engine reads these classes and their fields by name.
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+
+# PdfBox creates security handlers and filters through reflection.
+-keep class com.tom_roush.pdfbox.pdmodel.encryption.** { *; }
+-keep class com.tom_roush.pdfbox.filter.** { *; }
+
+# Optional dependencies that are not included.
+-dontwarn com.gemalto.jp2.**
+-dontwarn com.google.re2j.**
+-dontwarn org.jspecify.annotations.**

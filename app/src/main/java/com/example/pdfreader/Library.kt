@@ -1,0 +1,162 @@
+package com.example.pdfreader
+
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+
+data class Book(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val lang: String,
+    val added: Long,
+    val opened: Long,
+    val sentence: Int,
+    val sentenceCount: Int,
+) {
+    val progress get() = if (sentenceCount <= 1) 0f else sentence / (sentenceCount - 1f)
+}
+
+/** A book's text, split into speakable sentences. */
+class Doc(val content: Content, lang: String) {
+    val sentences = TextProcessing.sentences(content.paras, Locale.forLanguageTag(lang))
+    private val firstOfPara = IntArray(content.paras.size + 1).also { a ->
+        var s = 0
+        for (p in content.paras.indices) {
+            while (s < sentences.size && sentences[s].para < p) s++
+            a[p] = s
+        }
+        a[content.paras.size] = sentences.size
+    }
+    private val charsBefore = IntArray(sentences.size + 1).also { a ->
+        sentences.forEachIndexed { i, s -> a[i + 1] = a[i] + s.end - s.start }
+    }
+
+    fun firstSentence(para: Int) = firstOfPara[para.coerceIn(0, content.paras.size)]
+    fun sentencesOf(para: Int) = firstOfPara[para] until firstOfPara[para + 1]
+    fun charsFrom(sentence: Int) = charsBefore.last() - charsBefore[sentence.coerceIn(0, sentences.size)]
+    fun chapterOf(para: Int) = content.chapters.indexOfLast { it.para <= para }
+}
+
+data class ImportState(val message: String? = null, val error: String? = null, val finishedId: String? = null)
+
+object Library {
+    val books = MutableStateFlow<List<Book>>(emptyList())
+    /** False until the saved library has been read from disk. */
+    val loaded = MutableStateFlow(false)
+    val importing = MutableStateFlow(ImportState())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val importLock = Mutex()
+    private val writeLock = Any()
+    private lateinit var app: Context
+    private val root get() = File(app.filesDir, "books")
+
+    fun init(context: Context) {
+        if (::app.isInitialized) return
+        app = context.applicationContext
+        scope.launch {
+            val found = root.listFiles().orEmpty().mapNotNull { dir -> runCatching { readMeta(dir) }.getOrNull() }
+            books.update { now -> (now + found).distinctBy { it.id } }
+            loaded.value = true
+        }
+    }
+
+    fun dir(id: String) = File(root, id)
+    fun cover(id: String) = File(dir(id), "cover.jpg")
+    fun pdf(id: String) = File(dir(id), "source.pdf")
+
+    fun importUri(uri: Uri) = import { Importer.fromUri(app, uri, it, ::progress) }
+    fun importUrl(url: String) = import { Importer.fromUrl(app, url, it, ::progress) }
+    fun importText(title: String, text: String) = import { Importer.fromText(title, text) }
+
+    private fun progress(message: String) = importing.update { ImportState(message) }
+
+    private fun import(read: (File) -> Imported) {
+        scope.launch {
+            importLock.withLock {
+                val id = UUID.randomUUID().toString()
+                val dir = dir(id).apply { mkdirs() }
+                progress("Opening…")
+                try {
+                    val r = read(dir)
+                    if (r.content.paras.isEmpty()) throw ImportException("No readable text was found.")
+                    progress("Preparing…")
+                    val encoded = encode(r.content)
+                    // Adding the same thing twice opens the copy that is already there.
+                    val same = books.value.find { b -> b.kind == r.kind && runCatching { File(dir(b.id), "content.json").readText() }.getOrNull() == encoded }
+                    if (same != null) {
+                        dir.deleteRecursively()
+                        importing.value = ImportState(finishedId = same.id)
+                        return@withLock
+                    }
+                    val lang = Importer.detectLanguage(app, r.content)
+                    val now = System.currentTimeMillis()
+                    val book = Book(id, r.title, r.kind, lang, now, now, 0, Doc(r.content, lang).sentences.size)
+                    File(dir, "content.json").writeText(encoded)
+                    writeMeta(book)
+                    books.update { it + book }
+                    importing.value = ImportState(finishedId = id)
+                } catch (e: CancellationException) {
+                    dir.deleteRecursively(); throw e
+                } catch (e: Throwable) {
+                    android.util.Log.w("Library", "Import failed", e)
+                    dir.deleteRecursively()
+                    importing.value = ImportState(error = Importer.explain(e))
+                }
+            }
+        }
+    }
+
+    fun load(book: Book): Doc {
+        val o = JSONObject(File(dir(book.id), "content.json").readText())
+        val ps = o.getJSONArray("paras"); val cs = o.getJSONArray("chapters")
+        return Doc(Content(
+            List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } },
+            List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } },
+        ), book.lang)
+    }
+
+    fun change(id: String, edit: (Book) -> Book) {
+        books.update { list -> list.map { if (it.id == id) edit(it) else it } }
+        scope.launch { books.value.find { it.id == id }?.let(::writeMeta) }
+    }
+
+    fun delete(id: String) {
+        books.update { list -> list.filterNot { it.id == id } }
+        scope.launch { synchronized(writeLock) { dir(id).deleteRecursively() } }
+    }
+
+    private fun encode(c: Content) = JSONObject()
+        .put("paras", JSONArray().apply { c.paras.forEach { put(JSONArray().put(it.text).put(it.page).put(if (it.heading) 1 else 0)) } })
+        .put("chapters", JSONArray().apply { c.chapters.forEach { put(JSONArray().put(it.title).put(it.para)) } })
+        .toString()
+
+    private fun writeMeta(b: Book) = synchronized(writeLock) {
+        val dir = dir(b.id)
+        if (!dir.exists()) return@synchronized
+        val tmp = File(dir, "meta.tmp")
+        tmp.writeText(JSONObject().put("title", b.title).put("kind", b.kind).put("lang", b.lang).put("added", b.added)
+            .put("opened", b.opened).put("sentence", b.sentence).put("count", b.sentenceCount).toString())
+        tmp.renameTo(File(dir, "meta.json"))
+        Unit
+    }
+
+    private fun readMeta(dir: File): Book {
+        val o = JSONObject(File(dir, "meta.json").readText())
+        return Book(dir.name, o.getString("title"), o.getString("kind"), o.getString("lang"), o.getLong("added"),
+            o.getLong("opened"), o.getInt("sentence"), o.getInt("count"))
+    }
+}
