@@ -128,7 +128,7 @@ object Library {
         val ps = o.getJSONArray("paras"); val cs = o.getJSONArray("chapters")
         val paras = List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } }
         val chapters = List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } }
-        return Doc(Content(paras, chapters.ifEmpty { TextProcessing.detectChapters(paras) }), book.lang)
+        return Doc(Content(paras, TextProcessing.bestChapters(chapters, paras)), book.lang)
     }
 
     fun change(id: String, edit: (Book) -> Book) {

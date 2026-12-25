@@ -11,7 +11,7 @@ val signing = Properties().apply {
     if (text != null) load(text.reader())
 }
 
-// A side-by-side copy for trying release builds: -PidSuffix=.check, optionally with -PtestVersion and -PtestFeed.
+// A side-by-side copy for trying builds: -PidSuffix=.check, optionally with -PtestVersion and -PtestFeed.
 val idSuffix = providers.gradleProperty("idSuffix").orNull
 val feed = providers.gradleProperty("testFeed").orNull?.takeIf { idSuffix != null }
     ?: "https://api.github.com/repos/tacokev/PDFReader/releases/latest"
@@ -26,8 +26,8 @@ android {
         applicationId = "com.example.pdfreader"
         minSdk = 29
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         providers.gradleProperty("testVersion").orNull?.takeIf { idSuffix != null }?.let { versionName = it; versionCode = 1 }
         buildConfigField("String", "UPDATE_FEED", "\"$feed\"")
         manifestPlaceholders["cleartext"] = feed.startsWith("http:").toString()
@@ -48,6 +48,7 @@ android {
     }
 
     buildTypes {
+        debug { idSuffix?.let { applicationIdSuffix = it } }
         release {
             signingConfig = signingConfigs.findByName("release")
             optimization {

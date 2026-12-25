@@ -84,4 +84,48 @@ class TextProcessingTest {
         assertTrue(Updater.isNewer("1.1", "1.0")); assertTrue(Updater.isNewer("v1.10", "1.9")); assertTrue(Updater.isNewer("2", "1.9.9"))
         assertEquals(false, Updater.isNewer("1.1", "1.1.0")); assertEquals(false, Updater.isNewer("1.0", "1.1"))
     }
+
+    @Test fun findsChaptersHeadedOnlyByNumerals() {
+        val pages = listOf("I", "II", "III", "IV").mapIndexed { i, n -> "$m$n\n$m${"Alpha Bravo Carol Delta".split(' ')[i]} ${body.text}\n$m${i + 1}\n" }
+        val paras = TextProcessing.cleanPages(pages)
+        assertEquals(listOf("Chapter I", "Chapter II", "Chapter III", "Chapter IV"), TextProcessing.detectChapters(paras).map { it.title })
+    }
+
+    @Test fun shortContentsListGivesWayToRealChapters() {
+        val paras = listOf(Para("Chapter 1"), body, Para("Chapter 2"), body, Para("Chapter 3"), body)
+        assertEquals(3, TextProcessing.bestChapters(listOf(Chapter("Cover", 0)), paras).size)
+        val own = (0..3).map { Chapter("Own $it", it) }
+        assertEquals(own, TextProcessing.bestChapters(own, paras))
+    }
+
+    @Test fun keepsChapterHeadingsInShortDocuments() {
+        val pages = (1..4).map { "${m}Chapter $it\n$m${"Alpha Bravo Carol Delta".split(' ')[it - 1]} ${body.text}\n$m$it\n" }
+        assertEquals(4, TextProcessing.detectChapters(TextProcessing.cleanPages(pages)).size)
+    }
+
+    @Test fun contentsListStartsAtTheHeadingOnItsPage() {
+        val paras = (1..3).flatMap { listOf(Para("The end of the chapter before.", it), Para("CHAPTER $it", it), body.copy(page = it)) }
+        val own = (0..2).map { Chapter("${it + 1} — A Title", it * 3) }
+        assertEquals(listOf(1, 4, 7), TextProcessing.bestChapters(own, paras).map { it.para })
+    }
+
+    @Test fun splitsParagraphsAtLargerGaps() {
+        var y = 50f
+        fun line(text: String, gap: Float): String { y += gap; return TextProcessing.lineAt(y) + text }
+        val page = listOf(line("CHAPTER I.", 0f), line("First line of text", 24f), line("continues here", 12f), line("and ends.", 12f),
+            line("Second paragraph", 24f), line("goes on", 12f), line("and on", 12f), line("and on", 12f), line("until done.", 12f)).joinToString("\n")
+        assertEquals(listOf("CHAPTER I.", "First line of text continues here and ends.", "Second paragraph goes on and on and on until done."),
+            TextProcessing.cleanPages(TextProcessing.splitAtGaps(listOf(page))).map { it.text })
+    }
+
+    @Test fun headingMayEndWithPeriod() {
+        assertEquals(listOf("CHAPTER I: Down the Rabbit-Hole", "CHAPTER II: Who Stole the Tarts?"),
+            chapters("CHAPTER I.", "Down the Rabbit-Hole", body, "CHAPTER II.", "Who Stole the Tarts?", body).map { it.title })
+    }
+
+    @Test fun blankLinesDrawnAsSpacesCountAsGaps() {
+        val texts = listOf("One starts", "and ends.", "  ", "Two starts", "and goes on", "and ends.", " ", "Three.")
+        val page = texts.mapIndexed { i, t -> TextProcessing.lineAt(50f + i * 12) + t }.joinToString("\n")
+        assertEquals(3, TextProcessing.cleanPages(TextProcessing.splitAtGaps(listOf(page))).size)
+    }
 }

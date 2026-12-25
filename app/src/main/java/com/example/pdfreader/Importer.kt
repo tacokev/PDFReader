@@ -17,7 +17,9 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import org.jsoup.Jsoup
@@ -147,6 +149,14 @@ object Importer {
         var title = fallbackTitle
         PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(ctx.cacheDir)).use { doc ->
             val upright = configure(object : PDFTextStripper() {
+                private var lineStart = true
+                override fun startPage(page: PDPage?) { lineStart = true; super.startPage(page) }
+                override fun writeLineSeparator() { super.writeLineSeparator(); lineStart = true }
+                // Note where each line sits, so that paragraphs can be told apart by the space between them.
+                override fun writeString(text: String, positions: MutableList<TextPosition>) {
+                    if (lineStart && positions.isNotEmpty()) { lineStart = false; output.write(TextProcessing.lineAt(positions[0].yDirAdj)) }
+                    super.writeString(text, positions)
+                }
                 // Sideways text is nearly always a margin stamp or a chart label.
                 override fun processTextPosition(text: TextPosition) { if (text.dir == 0f) super.processTextPosition(text) }
             })
@@ -158,24 +168,25 @@ object Importer {
             val total = doc.numberOfPages
             for (i in 1..total) {
                 if (i % 5 == 1) progress("Reading page $i of $total")
-                pages += read(upright, i).takeIf { t -> t.count(Char::isLetterOrDigit) >= 12 } ?: read(everything, i)
+                pages += read(upright, i).takeIf { t -> TextProcessing.letters(t) >= 12 } ?: read(everything, i)
             }
             doc.documentInformation?.title?.let(TextProcessing::squash)
                 ?.takeIf { it.length in 4..150 && ' ' in it && !it.startsWith("Microsoft Word") && !it.contains("untitled", true) }
                 ?.let { title = it }
             runCatching {
-                var items = doc.documentCatalog.documentOutline?.children()?.toList().orEmpty()
-                if (items.size == 1 && items[0].hasChildren()) items = items[0].children().toList()
-                items.forEach { item ->
-                    val page = runCatching { item.findDestinationPage(doc) }.getOrNull() ?: return@forEach
-                    outline += TextProcessing.squash(item.title.orEmpty()) to doc.pages.indexOf(page)
-                }
+                fun pageOf(item: PDOutlineItem) = runCatching { item.findDestinationPage(doc) }.getOrNull()?.let(doc.pages::indexOf) ?: -1
+                // Skip entries that lead nowhere, such as links to the publisher.
+                var items = doc.documentCatalog.documentOutline?.children()?.toList().orEmpty().filter { it.hasChildren() || pageOf(it) >= 0 }
+                // The book title is often the only real entry, with the chapters beneath it.
+                while (items.size in 1..2 && items.any { it.hasChildren() })
+                    items = items.flatMap { if (it.hasChildren()) it.children().toList() else listOf(it) }
+                items.forEach { outline += TextProcessing.squash(it.title.orEmpty()) to pageOf(it) }
             }
         }
         ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
             PdfRenderer(fd).use { r ->
                 saveCover(render(r, 0, 480), dir)
-                val scanned = pages.indices.filter { p -> p < r.pageCount && pages[p].count(Char::isLetterOrDigit) < 12 }
+                val scanned = pages.indices.filter { p -> p < r.pageCount && TextProcessing.letters(pages[p]) < 12 }
                 scanned.forEachIndexed { n, p ->
                     progress("Recognising scanned page ${n + 1} of ${scanned.size}")
                     val bmp = render(r, p, 1600)
@@ -184,7 +195,7 @@ object Importer {
                 }
             }
         }
-        val paras = TextProcessing.cleanPages(pages)
+        val paras = TextProcessing.cleanPages(TextProcessing.splitAtGaps(pages))
         val chapters = outline.filter { it.first.isNotEmpty() && it.second >= 0 }.mapNotNull { (t, page) ->
             // Several entries can share a page, so look for the heading itself first.
             val exact = paras.indexOfFirst { it.page == page && it.text.replace(numbering, "").startsWith(t.replace(numbering, ""), ignoreCase = true) }

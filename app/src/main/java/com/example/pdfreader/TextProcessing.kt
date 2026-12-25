@@ -27,6 +27,40 @@ object TextProcessing {
 
     fun squash(s: String) = s.replace("\u00AD", "").replace(spaces, " ").trim()
 
+    private const val AT = '\uE000'
+    private const val AT_END = '\uE001'
+    private val lineMark = Regex("$AT(-?\\d+)$AT_END")
+
+    /** Tag for a line's vertical position, in tenths of a point; removed again by [splitAtGaps]. */
+    fun lineAt(y: Float) = "$AT${Math.round(y * 10)}$AT_END"
+    fun letters(raw: String) = raw.replace(lineMark, "").count(Char::isLetterOrDigit)
+
+    /** Starts a paragraph wherever the space above a line is clearly larger than usual for the page. */
+    fun splitAtGaps(pages: List<String>): List<String> {
+        fun median(l: List<Int>) = l.sorted().let { if (it.isEmpty()) 0 else it[it.size / 2] }
+        val lines = pages.map { it.split('\n') }
+        val gaps = lines.map { page ->
+            var last: Int? = null
+            page.map { line ->
+                val y = lineMark.find(line)?.groupValues?.get(1)?.toInt() ?: return@map 0
+                // Some PDFs draw blank lines as spaces; those are part of the gap.
+                if (line.replace(lineMark, "").all { it.isWhitespace() || it == PARA || it == '\u00A0' }) return@map 0
+                val gap = last?.let { y - it } ?: 0
+                last = y
+                gap
+            }
+        }
+        val usual = median(gaps.flatten().filter { it > 20 })
+        return lines.mapIndexed { p, page ->
+            val own = gaps[p].filter { it > 20 }
+            val normal = if (own.size >= 8) median(own) else usual
+            page.mapIndexed { i, line ->
+                val text = line.replace(lineMark, "")
+                if (normal > 0 && gaps[p][i] > normal * 1.4f && !text.startsWith(PARA)) "$PARA$text" else text
+            }.joinToString("\n")
+        }
+    }
+
     /** Turns raw PDF pages (lines, with [PARA] at paragraph starts) into flowing paragraphs. */
     fun cleanPages(pages: List<String>): List<Para> {
         val lines = pages.map { p ->
@@ -34,7 +68,11 @@ object TextProcessing {
             p.replace("\r", "").replace(Regex("$PARA\\s*"), "\n$PARA").split('\n')
                 .filter { it.trim(PARA, ' ', '\t', '\u00A0').isNotEmpty() }
         }
-        fun key(l: String) = squash(l.replace(PARA.toString(), "")).replace(Regex("""\d+"""), "#").lowercase()
+        fun key(l: String): String {
+            val t = squash(l.replace(PARA.toString(), ""))
+            // Page numbers vary within a running header, but "Chapter 1" and "Chapter 2" are different lines.
+            return (if (chapterLine.containsMatchIn(t)) t else t.replace(Regex("""\d+"""), "#")).lowercase()
+        }
         fun atEdge(i: Int, size: Int) = i < 2 || i >= size - 2
 
         val counts = HashMap<String, Int>()
@@ -50,7 +88,7 @@ object TextProcessing {
                 val plain = squash(line.replace(PARA.toString(), ""))
                 val outermost = i == 0 || i == page.size - 1
                 !(atEdge(i, page.size) && (counts[key(line)] ?: 0) >= repeated) &&
-                    !(outermost && pageNumber.matches(plain))
+                    !(outermost && pageNumber.matches(plain) && !romanLine.matches(plain))
             }
             val sb = StringBuilder()
             fun flush() {
@@ -108,10 +146,30 @@ object TextProcessing {
         .replace(Regex("""(?<!\w)[*_](\S[^*_]*)[*_](?!\w)"""), "$1")
 
     private val numeral = """(?:\d{1,3}|[IVXLCivxlc]{1,7}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:[- ]\w+)?)"""
-    private val chapterLine = Regex("""^(?:chapter|part|book|kapitel|chapitre|cap[ií]tulo|capitolo)\s+$numeral(?![\w-])""", RegexOption.IGNORE_CASE)
+    private val chapterLine = Regex("""^(?:chapter|part|book|letter|act|canto|kapitel|chapitre|cap[ií]tulo|capitolo)\s+$numeral(?![\w-])""", RegexOption.IGNORE_CASE)
     private val namedLine = Regex("""^(?:prologue|epilogue|introduction|preface|foreword|afterword|conclusion|appendix(?:\s+\w)?)$""", RegexOption.IGNORE_CASE)
     private val numberedLine = Regex("""^(\d{1,2})[.)]?\s+\p{Lu}.{1,58}$""")
+    /** A chapter headed only by a capital numeral. Page numbers in front matter use small ones. */
+    private val romanLine = Regex("""^[IVXLC]{1,7}\.?$""")
     private val contentsLine = Regex("""(?:\.\s?){3,}\s*\d+$|\D\s\d{1,4}$""")
+
+    private fun roman(s: String): Int {
+        val v = s.mapNotNull { mapOf('I' to 1, 'V' to 5, 'X' to 10, 'L' to 50, 'C' to 100)[it] }
+        return v.indices.sumOf { i -> if (i + 1 < v.size && v[i] < v[i + 1]) -v[i] else v[i] }
+    }
+
+    /** The document's own list, unless it is too short to be a real one and the text shows more. */
+    fun bestChapters(own: List<Chapter>, paras: List<Para>): List<Chapter> =
+        detectChapters(paras).let { found ->
+            if (own.size < 3) return@let if (found.size > own.size) found else own
+            // Contents lists often point at a page; start at the heading on it, not at the end of the last chapter.
+            val byPage = found.groupBy { paras[it.para].page }
+            own.map { o ->
+                val here = byPage[paras[o.para].page]?.singleOrNull()
+                val alone = own.count { paras[it.para].page == paras[o.para].page } == 1
+                if (here != null && alone && here.para > o.para && !paras[o.para].text.startsWith(o.title, ignoreCase = true)) o.copy(para = here.para) else o
+            }
+        }
 
     /** Finds chapter headings in documents that carry no table of contents of their own. */
     fun detectChapters(paras: List<Para>): List<Chapter> {
@@ -122,14 +180,14 @@ object TextProcessing {
             if (t.length > 90) return head
             val next = paras.getOrNull(i + 1)?.text
             val bare = t.length <= head.length + 1
-            return if (bare && next != null && next.length <= 70 && next.last() !in ".!?,;:" && !chapterLine.containsMatchIn(next)) "$head: $next" else t
+            return if (bare && next != null && next.length <= 70 && next.last() !in ".,;:" && !chapterLine.containsMatchIn(next)) "${head.trimEnd('.')}: $next" else t
         }
         val named = paras.indices.filter { i ->
             val t = paras[i].text
             val m = chapterLine.find(t)
             if (m == null) namedLine.matches(t)
             // Prose such as "Chapter 4 describes…" is not a heading; "CHAPTER 4 It was…" is.
-            else (t.length <= 90 && t.last() !in ".,;" && !t.drop(m.value.length).trimStart().let { r -> r.isNotEmpty() && r[0].isLowerCase() }) ||
+            else (t.length <= 90 && (t.last() !in ".,;" || t.length <= m.value.length + 1) && !t.drop(m.value.length).trimStart().let { r -> r.isNotEmpty() && r[0].isLowerCase() }) ||
                 t.substringBefore(' ').let { it.length > 3 && it == it.uppercase() }
         }.filter { i -> chapterLine.find(paras[i].text)?.let { m -> !contentsLine.containsMatchIn(paras[i].text.drop(m.value.length)) } ?: true }
         if (named.count { chapterLine.containsMatchIn(paras[it].text) } >= 2) {
@@ -145,7 +203,14 @@ object TextProcessing {
             if (p.text.last() in ".,;:" || contentsLine.containsMatchIn(p.text)) return@forEachIndexed
             if (n == run.size + 1 && (run.isEmpty() || before[i] - before[run.last()] > 400)) run += i
         }
-        return if (run.size >= 3) run.map { Chapter(paras[it].text, it) } else emptyList()
+        fun withNamed(list: List<Chapter>) = (list + paras.indices.filter { namedLine.matches(paras[it].text) }.map { Chapter(paras[it].text, it) })
+            .distinctBy { it.para }.sortedBy { it.para }
+        if (run.size >= 3) return withNamed(run.map { Chapter(paras[it].text, it) })
+        run.clear()
+        paras.forEachIndexed { i, p ->
+            if (romanLine.matches(p.text) && roman(p.text) == run.size + 1 && (run.isEmpty() || before[i] - before[run.last()] > 400)) run += i
+        }
+        return if (run.size >= 3) withNamed(run.map { Chapter("Chapter " + paras[it].text.trimEnd('.'), it) }) else emptyList()
     }
 
     fun sentences(paras: List<Para>, locale: Locale = Locale.ENGLISH): List<Sentence> {
