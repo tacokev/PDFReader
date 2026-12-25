@@ -79,6 +79,8 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
     var pages by rememberSaveable(id) { mutableStateOf(false) }
     var sheet by rememberSaveable { mutableStateOf("") }
     var panel by remember { mutableStateOf(0.dp) }
+    // Goes up with each choice from the contents, so that the view moves there even if the reader had scrolled away.
+    var picks by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val doc = player.doc.takeIf { player.bookId == id }
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 76.dp
@@ -86,8 +88,8 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(page)) {
         if (doc != null) AnimatedContent(pages, transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), 0.97f)) togetherWith fadeOut(tween(140)) }, label = "view") {
-            if (it) PdfPages(id, doc, doc.pageOf(player.sentence), top, panel)
-            else TextPages(doc, player, size, top, panel)
+            if (it) PdfPages(id, doc, doc.pageOf(player.sentence), picks, top, panel)
+            else TextPages(doc, player, size, picks, top, panel)
         } else if (failed) Text("This document couldn't be loaded.", Modifier.align(Alignment.Center), color = palette.muted)
         else Orb(player.voice, 56.dp, active = true, modifier = Modifier.align(Alignment.Center))
 
@@ -116,7 +118,7 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
             "speed" -> SpeedSheet(player.speed)
             "sleep" -> SleepSheet(doc, player) { sheet = "" }
             "look" -> LookSheet(size, { size = it }) { prefs.edit().putFloat("size", size).apply() }
-            "chapters" -> ContentsSheet(id, doc, player, book?.kind == "PDF") { Player.seekTo(it, play = true); sheet = "" }
+            "chapters" -> ContentsSheet(id, doc, player, book?.kind == "PDF") { Player.seekTo(it, play = true); picks++; sheet = "" }
         }
     }
 }
@@ -303,13 +305,14 @@ fun ThemeChoice() {
 }
 
 @Composable
-private fun TextPages(doc: Doc, player: PlayState, size: Float, top: Dp, bottom: Dp) {
+private fun TextPages(doc: Doc, player: PlayState, size: Float, picks: Int, top: Dp, bottom: Dp) {
     val currentPara = doc.sentences.getOrNull(player.sentence)?.para ?: 0
     val list = rememberLazyListState(currentPara)
     val dragged by list.interactionSource.collectIsDraggedAsState()
     var follow by remember { mutableStateOf(true) }
     var layout by remember { mutableStateOf<Pair<Int, TextLayoutResult>?>(null) }
     LaunchedEffect(dragged) { if (dragged) follow = false }
+    LaunchedEffect(picks) { follow = true }
 
     // Keep the sentence being read in view until the reader scrolls away.
     LaunchedEffect(player.sentence, follow, layout?.first, bottom > 0.dp) {
@@ -435,16 +438,19 @@ private fun PdfPage(source: PdfSource, index: Int, width: Int, modifier: Modifie
 
 /** The original pages. Tapping one selects it and offers to read from there. */
 @Composable
-private fun PdfPages(id: String, doc: Doc, current: Int, top: Dp, bottom: Dp) {
+private fun PdfPages(id: String, doc: Doc, current: Int, picks: Int, top: Dp, bottom: Dp) {
     val src = rememberPdf(id) ?: return
-    var selected by rememberSaveable(id) { mutableStateOf<Int?>(null) }
+    var selected by rememberSaveable(id, picks) { mutableStateOf<Int?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = constraints.maxWidth
         val target = current.coerceIn(0, maxOf(0, src.count - 1))
         val list = rememberLazyListState(target)
         // Turn the page along with the voice, unless the reader is choosing a page.
         var shown by remember { mutableIntStateOf(target) }
-        LaunchedEffect(target, selected) { if (target != shown && selected == null) { shown = target; list.animateScrollToItem(target) } }
+        var seen by remember { mutableIntStateOf(picks) }
+        LaunchedEffect(target, selected, picks) {
+            if (selected == null && (target != shown || picks != seen)) { shown = target; seen = picks; list.animateScrollToItem(target) }
+        }
         LazyColumn(state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = top + 8.dp, bottom = bottom + 80.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(src.count) { i ->
                 val edge by animateDpAsState(if (selected == i) 4.dp else 0.dp, spring(0.6f, 500f), label = "edge")
