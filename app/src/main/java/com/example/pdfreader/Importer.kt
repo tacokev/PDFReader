@@ -96,7 +96,7 @@ object Importer {
     private fun read(ctx: Context, file: File, name: String, mime: String, url: String?, dir: File, progress: (String) -> Unit): Imported {
         val head = file.inputStream().use { s -> ByteArray(1024).let { b -> String(b, 0, maxOf(0, s.read(b)), Charsets.ISO_8859_1) } }
         val ext = name.substringAfterLast('.', "").lowercase()
-        val title = name.substringBeforeLast('.').replace('_', ' ').trim().ifEmpty { "Document" }
+        val title = name.replace(Regex("\\.(?=[^.]*[A-Za-z])[A-Za-z0-9]{1,8}$"), "").replace('_', ' ').trim().ifEmpty { "Document" }
         try {
             return when {
                 "%PDF-" in head -> {

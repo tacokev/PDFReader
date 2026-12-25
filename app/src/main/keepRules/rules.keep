@@ -21,3 +21,6 @@
 -dontwarn com.gemalto.jp2.**
 -dontwarn com.google.re2j.**
 -dontwarn org.jspecify.annotations.**
+
+# ML Kit creates its component registrars by name; its own rule keeps the class but not the constructor.
+-keep class * implements com.google.firebase.components.ComponentRegistrar { <init>(); }
