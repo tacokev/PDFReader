@@ -6,10 +6,12 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.compose.animation.*
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
@@ -29,17 +31,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
@@ -81,6 +88,8 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
     var panel by remember { mutableStateOf(0.dp) }
     // Goes up with each choice from the contents, so that the view moves there even if the reader had scrolled away.
     var picks by remember { mutableIntStateOf(0) }
+    val allMarks by Library.marks.collectAsStateWithLifecycle()
+    val marks = allMarks[id] ?: Marks()
     val density = LocalDensity.current
     val doc = player.doc.takeIf { player.bookId == id }
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 76.dp
@@ -89,7 +98,7 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
     Box(Modifier.fillMaxSize().background(page)) {
         if (doc != null) AnimatedContent(pages, transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), 0.97f)) togetherWith fadeOut(tween(140)) }, label = "view") {
             if (it) PdfPages(id, doc, doc.pageOf(player.sentence), picks, top, panel)
-            else TextPages(doc, player, size, picks, top, panel)
+            else TextPages(id, doc, marks, player, size, picks, top, panel)
         } else if (failed) Text("This document couldn't be loaded.", Modifier.align(Alignment.Center), color = palette.muted)
         else Orb(player.voice, 56.dp, active = true, modifier = Modifier.align(Alignment.Center))
 
@@ -107,11 +116,11 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
 
         AnimatedVisibility(doc != null, Modifier.align(Alignment.BottomCenter).onSizeChanged { panel = with(density) { it.height.toDp() } },
             enter = slideInVertically(spring(0.8f, 350f)) { it } + fadeIn(), exit = fadeOut()) {
-            if (doc != null) Controls(doc, player) { sheet = it }
+            if (doc != null) Controls(id, doc, marks, player) { sheet = it }
         }
     }
 
-    if (sheet.isNotEmpty() && doc != null) ModalBottomSheet({ sheet = "" }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = sheet != "chapters"),
+    if (sheet.isNotEmpty() && doc != null) ModalBottomSheet({ sheet = "" }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = sheet != "chapters" && sheet != "marks"),
         containerColor = palette.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) {
         when (sheet) {
             "voice" -> VoiceSheet(player)
@@ -119,6 +128,7 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
             "sleep" -> SleepSheet(doc, player) { sheet = "" }
             "look" -> LookSheet(size, { size = it }) { prefs.edit().putFloat("size", size).apply() }
             "chapters" -> ContentsSheet(id, doc, player, book?.kind == "PDF") { Player.seekTo(it, play = true); picks++; sheet = "" }
+            "marks" -> MarksSheet(id, doc, marks, book?.kind == "PDF") { Player.seekTo(it, play = true); picks++; sheet = "" }
         }
     }
 }
@@ -162,6 +172,53 @@ private fun ContentsSheet(id: String, doc: Doc, player: PlayState, pdf: Boolean,
     }
 }
 
+/** Bookmarks or highlights in reading order; choosing one starts reading there. */
+@Composable
+private fun MarksSheet(id: String, doc: Doc, marks: Marks, pdf: Boolean, onPick: (Int) -> Unit) {
+    var highlights by rememberSaveable { mutableStateOf(marks.bookmarks.isEmpty() && marks.highlights.isNotEmpty()) }
+    fun place(para: Int) = listOfNotNull(if (pdf) doc.content.paras.getOrNull(para)?.let { "Page ${it.page + 1}" } else null,
+        doc.content.chapters.getOrNull(doc.chapterOf(para))?.title).joinToString(" · ")
+    fun text(para: Int, start: Int, end: Int) = doc.content.paras.getOrNull(para)?.text.orEmpty().let { it.substring(start.coerceIn(0, it.length), end.coerceIn(minOf(start, it.length), it.length)) }.trim()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
+            listOf(false to "Bookmarks", true to "Highlights").forEach { (h, name) ->
+                Pill(selected = highlights == h, onClick = { highlights = h }) { Text(name, style = MaterialTheme.typography.titleSmall, color = if (highlights == h) palette.page else palette.ink) }
+            }
+        }
+        val empty = if (highlights) marks.highlights.isEmpty() else marks.bookmarks.isEmpty()
+        if (empty) Text(if (highlights) "Press and hold a sentence to highlight it. Keep holding and drag to choose the words." else "Tap the bookmark button to save the sentence being read.",
+            Modifier.padding(start = 4.dp, end = 4.dp, top = 12.dp, bottom = 48.dp), style = MaterialTheme.typography.bodyLarge, color = palette.muted)
+        else LazyColumn(contentPadding = PaddingValues(start = 4.dp, bottom = 32.dp)) {
+            if (highlights) itemsIndexed(marks.highlights) { _, h ->
+                MarkRow(text(h.para, h.start, h.end), place(h.para), "highlight", { onPick(doc.sentenceAt(h.para, h.start)) }, { Library.mark(id) { it.copy(highlights = it.highlights - h) } }) {
+                    Box(Modifier.size(16.dp).clip(CircleShape).background(markColors[h.color.coerceIn(markColors.indices)].second))
+                }
+            } else itemsIndexed(marks.bookmarks) { _, b ->
+                val at = doc.sentenceAt(b.para, b.start)
+                MarkRow(text(b.para, b.start, doc.sentences.getOrNull(at)?.end ?: b.start), place(b.para), "bookmark", { onPick(at) }, { Library.mark(id) { it.copy(bookmarks = it.bookmarks - b) } }) {
+                    Ico(R.drawable.ic_bookmark_on, null, Modifier.size(20.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkRow(text: String, place: String, kind: String, onPick: () -> Unit, onDelete: () -> Unit, icon: @Composable () -> Unit) =
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).bounce(0.98f, onClick = onPick).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(34.dp)) { icon() }
+            Column(Modifier.weight(1f)) {
+                Text(text, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge, color = palette.ink)
+                if (place.isNotEmpty()) Text(place, Modifier.padding(top = 3.dp), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = palette.muted)
+            }
+        }
+        Box(Modifier.bounce(0.85f, onClick = onDelete).size(48.dp), Alignment.Center) { Ico(R.drawable.ic_close, "Delete $kind", Modifier.size(18.dp), palette.muted) }
+    }
+
+/** Highlighter colours. Green is left out because it marks the sentence being read. */
+private val markColors = listOf("Yellow" to Color(0xFFFFC928), "Blue" to Color(0xFF3FA9FF), "Pink" to Color(0xFFFF5FA2), "Purple" to Color(0xFFA06BFF))
+
 @Composable
 private fun TopAction(onClick: () -> Unit, content: @Composable () -> Unit) =
     Box(Modifier.bounce(0.88f, onClick = onClick).fillMaxHeight().widthIn(min = 40.dp).padding(horizontal = 8.dp), Alignment.Center) { content() }
@@ -179,7 +236,7 @@ private fun left(seconds: Float): String {
 }
 
 @Composable
-private fun Controls(doc: Doc, player: PlayState, open: (String) -> Unit) {
+private fun Controls(id: String, doc: Doc, marks: Marks, player: PlayState, open: (String) -> Unit) {
     val last = maxOf(1, doc.sentences.size - 1)
     var drag by remember(doc) { mutableStateOf<Float?>(null) }
     val at = drag?.let { (it * last).toInt() } ?: player.sentence
@@ -187,13 +244,19 @@ private fun Controls(doc: Doc, player: PlayState, open: (String) -> Unit) {
     val shape = RoundedCornerShape(topStart = 34.dp, topEnd = 34.dp)
     Column(Modifier.fillMaxWidth().floating(shape, 24.dp).navigationBarsPadding().padding(horizontal = 24.dp).padding(top = 14.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(36.dp)) {
+        Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            val now = doc.sentences.getOrNull(player.sentence)
+            val saved = now != null && marks.bookmarkIn(now) != null
+            Box(Modifier.bounce(0.8f, now != null) { now?.let { s -> Library.mark(id) { it.toggleBookmark(s) } } }.size(48.dp), Alignment.Center) {
+                Ico(if (saved) R.drawable.ic_bookmark_on else R.drawable.ic_bookmark, if (saved) "Remove bookmark" else "Bookmark this sentence", Modifier.size(24.dp))
+            }
             Box(Modifier.bounce(0.8f) { Player.skip(-1) }.size(52.dp), Alignment.Center) { Ico(R.drawable.ic_previous, "Previous sentence", Modifier.size(28.dp)) }
             Box(Modifier.bounce(0.85f, onClick = Player::toggle).size(68.dp), Alignment.Center) {
                 if (player.playing && player.buffering) CircularProgressIndicator(Modifier.size(64.dp), palette.ink, 2.5.dp, palette.track)
                 PlayIcon(player.playing, 46.dp)
             }
             Box(Modifier.bounce(0.8f) { Player.skip(1) }.size(52.dp), Alignment.Center) { Ico(R.drawable.ic_next, "Next sentence", Modifier.size(28.dp)) }
+            Box(Modifier.bounce(0.8f) { open("marks") }.size(48.dp), Alignment.Center) { Ico(R.drawable.ic_highlight, "Bookmarks and highlights", Modifier.size(24.dp)) }
         }
         ThinSlider(drag ?: (player.sentence.toFloat() / last), "Position", onChange = { drag = it }) {
             drag?.let { Player.seekTo((it * last).toInt()) }; drag = null
@@ -305,18 +368,23 @@ fun ThemeChoice() {
 }
 
 @Composable
-private fun TextPages(doc: Doc, player: PlayState, size: Float, picks: Int, top: Dp, bottom: Dp) {
+private fun TextPages(id: String, doc: Doc, marks: Marks, player: PlayState, size: Float, picks: Int, top: Dp, bottom: Dp) {
     val currentPara = doc.sentences.getOrNull(player.sentence)?.para ?: 0
     val list = rememberLazyListState(currentPara)
     val dragged by list.interactionSource.collectIsDraggedAsState()
     var follow by remember { mutableStateOf(true) }
     var layout by remember { mutableStateOf<Pair<Int, TextLayoutResult>?>(null) }
+    // Text chosen by pressing and holding, waiting for a colour.
+    var chosen by remember(doc) { mutableStateOf<Sentence?>(null) }
+    val highlights = remember(marks) { marks.highlights.groupBy { it.para } }
+    val bookmarks = remember(marks) { marks.bookmarks.groupBy({ it.para }, { it.start }) }
+    BackHandler(chosen != null) { chosen = null }
     LaunchedEffect(dragged) { if (dragged) follow = false }
-    LaunchedEffect(picks) { follow = true }
+    LaunchedEffect(picks) { follow = true; chosen = null }
 
     // Keep the sentence being read in view until the reader scrolls away.
-    LaunchedEffect(player.sentence, follow, layout?.first, bottom > 0.dp) {
-        if (!follow) return@LaunchedEffect
+    LaunchedEffect(player.sentence, follow, layout?.first, bottom > 0.dp, chosen == null) {
+        if (!follow || chosen != null) return@LaunchedEffect
         val s = doc.sentences.getOrNull(player.sentence) ?: return@LaunchedEffect
         val info = list.layoutInfo
         val view = info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding
@@ -330,15 +398,38 @@ private fun TextPages(doc: Doc, player: PlayState, size: Float, picks: Int, top:
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = top + 8.dp, bottom = bottom + 24.dp)) {
             itemsIndexed(doc.content.paras) { i, para ->
-                Paragraph(doc, i, para, player.sentence.takeIf { i == currentPara }, size, { layout = i to it }) { follow = true; Player.seekTo(it, play = true) }
+                Paragraph(doc, i, para, player.sentence.takeIf { i == currentPara }, size, highlights[i].orEmpty(), bookmarks[i].orEmpty(),
+                    chosen?.takeIf { it.para == i }, { chosen = it }, { layout = i to it }) {
+                    if (chosen != null) chosen = null else { follow = true; Player.seekTo(it, play = true) }
+                }
             }
         }
         val page = palette.page
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(bottom + 72.dp).background(Brush.verticalGradient(listOf(page.copy(alpha = 0f), page))))
-        AnimatedVisibility(!follow, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 16.dp),
+        AnimatedVisibility(!follow && chosen == null, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 16.dp),
             enter = slideInVertically(spring(0.6f, 450f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
             Box(Modifier.padding(8.dp).bounce { follow = true }.clip(CircleShape).background(palette.ink).padding(horizontal = 18.dp, vertical = 11.dp)) {
                 Text("Back to current sentence", style = MaterialTheme.typography.titleSmall, color = palette.page)
+            }
+        }
+        // Keep the last choice while the bar slides away.
+        var last by remember(doc) { mutableStateOf(Sentence(0, 0, 0)) }
+        chosen?.let { last = it }
+        AnimatedVisibility(chosen != null, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 16.dp),
+            enter = slideInVertically(spring(0.6f, 450f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+            val on = marks.highlights.filter { it.para == last.para && it.start < last.end && it.end > last.start }
+            Row(Modifier.padding(8.dp).floating(CircleShape).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                markColors.forEachIndexed { c, (name, color) ->
+                    Box(Modifier.bounce(0.85f) { Library.mark(id) { it.highlight(Highlight(last.para, last.start, last.end, c)) }; chosen = null }.size(48.dp)
+                        .semantics { contentDescription = "Highlight in ${name.lowercase()}" }, Alignment.Center) {
+                        Box(Modifier.size(28.dp).clip(CircleShape).background(color), Alignment.Center) {
+                            if (on.any { it.color == c }) Ico(R.drawable.ic_check, null, Modifier.size(16.dp), Color.Black)
+                        }
+                    }
+                }
+                if (on.isNotEmpty()) Box(Modifier.bounce(0.85f) { Library.mark(id) { it.clear(last.para, last.start, last.end) }; chosen = null }.size(48.dp), Alignment.Center) {
+                    Ico(R.drawable.ic_close, "Remove highlight", Modifier.size(20.dp))
+                }
             }
         }
     }
@@ -361,11 +452,24 @@ private fun TextLayoutResult.lineRects(start: Int, end: Int): List<Rect> {
 }
 
 @Composable
-private fun Paragraph(doc: Doc, index: Int, para: Para, active: Int?, size: Float, onLayout: (TextLayoutResult) -> Unit, onTap: (Int) -> Unit) {
+private fun Paragraph(doc: Doc, index: Int, para: Para, active: Int?, size: Float, highlights: List<Highlight>, bookmarks: List<Int>,
+    chosen: Sentence?, onChoose: (Sentence) -> Unit, onLayout: (TextLayoutResult) -> Unit, onTap: (Int) -> Unit) {
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val colors = palette
     val sentence = active?.let { doc.sentences.getOrNull(it) }?.takeIf { it.para == index }
     val lines = remember(sentence, layout) { val l = layout; if (sentence == null || l == null) emptyList() else l.lineRects(sentence.start, sentence.end) }
+    val painted = remember(highlights, layout) {
+        layout?.let { l -> highlights.map { markColors[it.color.coerceIn(markColors.indices)].second to l.lineRects(it.start, it.end) } }.orEmpty()
+    }
+    val picked = remember(chosen, layout) { layout?.let { l -> chosen?.let { l.lineRects(it.start, it.end) } }.orEmpty() }
+    val ribbons = remember(bookmarks, layout) {
+        layout?.let { l -> bookmarks.map { l.getLineForOffset(it.coerceIn(0, l.layoutInput.text.length)) }.distinct().map { (l.getLineTop(it) + l.getLineBottom(it)) / 2 } }.orEmpty()
+    }
+    val haptics = LocalHapticFeedback.current
+    val currentHighlights by rememberUpdatedState(highlights)
+    val choose by rememberUpdatedState(onChoose)
+    val tap by rememberUpdatedState(onTap)
+    fun sentenceAt(offset: Int) = doc.sentencesOf(index).let { r -> if (r.isEmpty()) null else r.firstOrNull { offset < doc.sentences[it].end } ?: r.last }
     val glow = remember { Animatable(0f) }
     LaunchedEffect(sentence) { if (sentence != null) { glow.snapTo(0.25f); glow.animateTo(1f, tween(260)) } else glow.snapTo(0f) }
     val word = remember { Animatable(Rect.Zero, RectConverter) }
@@ -388,16 +492,47 @@ private fun Paragraph(doc: Doc, index: Int, para: Para, active: Int?, size: Floa
             val inset = 2.dp.toPx(); val out = 4.dp.toPx(); val r = CornerRadius(6.dp.toPx())
             for (b in lines) drawRoundRect(colors.sentence, b.topLeft.copy(x = b.left - out, y = b.top + inset),
                 androidx.compose.ui.geometry.Size(b.width + out * 2, b.height - inset * 2), r, alpha = glow.value)
+            for ((color, rects) in painted) for (b in rects) drawRoundRect(color, b.topLeft.copy(y = b.top + inset),
+                androidx.compose.ui.geometry.Size(b.width, b.height - inset * 2), CornerRadius(3.dp.toPx()), alpha = 0.38f)
+            for (b in picked) drawRoundRect(colors.ink, b.topLeft.copy(x = b.left - out, y = b.top + inset),
+                androidx.compose.ui.geometry.Size(b.width + out * 2, b.height - inset * 2), r, alpha = 0.2f)
+            // A small ribbon in the margin beside each bookmarked sentence.
+            for (y in ribbons) {
+                val x = -16.dp.toPx(); val w = 8.dp.toPx(); val h = 6.dp.toPx()
+                drawPath(Path().apply { moveTo(x, y - h); lineTo(x + w, y - h); lineTo(x + w, y + h); lineTo(x + w / 2, y + h * 0.45f); lineTo(x, y + h); close() }, colors.ink)
+            }
             val w = word.value
             if (w.width > 0) drawRoundRect(colors.word, w.topLeft.copy(x = w.left - out, y = w.top + inset),
                 androidx.compose.ui.geometry.Size(w.width + out * 2, w.height - inset * 2), r)
         }
-        .semantics { onClick("Read from here") { onTap(doc.firstSentence(index)); true } }
+        .semantics {
+            onClick("Read from here") { onTap(doc.firstSentence(index)); true }
+            onLongClick("Highlight") { sentenceAt(0)?.let { onChoose(doc.sentences[it]) }; true }
+        }
         .pointerInput(doc, index) {
             detectTapGestures { pos ->
                 val offset = layout?.getOffsetForPosition(pos) ?: return@detectTapGestures
-                val range = doc.sentencesOf(index)
-                if (!range.isEmpty()) onTap(range.firstOrNull { offset < doc.sentences[it].end } ?: range.last)
+                sentenceAt(offset)?.let(tap)
+            }
+        }
+        // Holding picks the sentence, or the highlight already there; dragging on from there picks words instead.
+        .pointerInput(doc, index) {
+            var from = 0
+            var origin = Offset.Zero
+            var moved = false
+            detectDragGesturesAfterLongPress(onDragStart = { pos ->
+                val offset = layout?.getOffsetForPosition(pos) ?: return@detectDragGesturesAfterLongPress
+                from = offset; origin = pos; moved = false
+                val old = currentHighlights.find { offset in it.start until it.end }
+                val range = old?.let { Sentence(index, it.start, it.end) } ?: sentenceAt(offset)?.let { doc.sentences[it] } ?: return@detectDragGesturesAfterLongPress
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                choose(range)
+            }) { change, _ ->
+                change.consume()
+                if (!moved && (change.position - origin).getDistance() < viewConfiguration.touchSlop) return@detectDragGesturesAfterLongPress
+                moved = true
+                val to = layout?.getOffsetForPosition(change.position) ?: return@detectDragGesturesAfterLongPress
+                TextProcessing.wordsBetween(para.text, from, to)?.let { choose(Sentence(index, it.first, it.last + 1)) }
             }
         },
         style = TextStyle(fontFamily = Inter, fontSize = (if (para.heading) size * 1.25f else size).sp, lineHeight = (size * 1.62f).sp, letterSpacing = (-0.012f).em,

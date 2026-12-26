@@ -7,6 +7,9 @@ data class Para(val text: String, val page: Int = 0, val heading: Boolean = fals
 data class Chapter(val title: String, val para: Int)
 data class Content(val paras: List<Para>, val chapters: List<Chapter> = emptyList())
 
+/** An entry of a PDF's own contents list; [page] is -1 when it leads nowhere. */
+class OutlineEntry(val title: String, val page: Int, val children: List<OutlineEntry> = emptyList())
+
 /** A spoken unit: characters [start, end) of paragraph [para]. */
 data class Sentence(val para: Int, val start: Int, val end: Int)
 
@@ -158,6 +161,33 @@ object TextProcessing {
         return v.indices.sumOf { i -> if (i + 1 < v.size && v[i] < v[i + 1]) -v[i] else v[i] }
     }
 
+    private val numbering = Regex("""^[\dA-Z]?[\d.]*\s+""")
+    private val groupLine = Regex("""^(?:part|book|volume|section)\s+$numeral(?![\w-])""", RegexOption.IGNORE_CASE)
+    private val numberedEntry = Regex("""^\d{1,3}(?:[.):]\s*|\s+)\D""")
+
+    /** Lists chapters that a PDF keeps beneath its parts, or beneath each book of a collection, but not sections within a chapter. */
+    private fun chapterEntries(items: List<OutlineEntry>): List<OutlineEntry> = items.flatMap { item ->
+        fun numbered(t: String) = numberedEntry.containsMatchIn(t) || chapterLine.containsMatchIn(t)
+        val group = groupLine.containsMatchIn(item.title) || (!numbered(item.title) && item.children.count { numbered(it.title) } >= 2)
+        if (group) listOf(item) + chapterEntries(item.children) else listOf(item)
+    }
+
+    /** Places the entries of a PDF's contents list in its text. */
+    fun outlineChapters(outline: List<OutlineEntry>, paras: List<Para>): List<Chapter> {
+        // Skip entries that lead nowhere, such as links to the publisher.
+        var items = outline.filter { it.children.isNotEmpty() || it.page >= 0 }
+        // The book title is often the only real entry, with the chapters beneath it.
+        while (items.size in 1..2 && items.any { it.children.isNotEmpty() }) items = items.flatMap { it.children.ifEmpty { listOf(it) } }
+        return chapterEntries(items).filter { it.title.isNotEmpty() && it.page >= 0 }.mapNotNull { e ->
+            // Several entries can share a page, so look for the heading itself first.
+            val exact = paras.indexOfFirst { it.page == e.page && it.text.replace(numbering, "").startsWith(e.title.replace(numbering, ""), ignoreCase = true) }
+            val para = if (exact >= 0) exact else paras.indexOfFirst { it.page >= e.page }
+            if (para < 0) null else Chapter(e.title, para)
+        }.distinctBy { it.para }.sortedBy { it.para }
+    }
+
+    private val firstNumeral = Regex("""\s(?:1|i|one)$""", RegexOption.IGNORE_CASE)
+
     /** The document's own list, unless it is too short to be a real one and the text shows more. */
     fun bestChapters(own: List<Chapter>, paras: List<Para>): List<Chapter> =
         detectChapters(paras).let { found ->
@@ -193,8 +223,21 @@ object TextProcessing {
         if (named.count { chapterLine.containsMatchIn(paras[it].text) } >= 2) {
             // A heading can appear again in a contents list or notes; the real one is followed by the most text.
             val body = named.mapIndexed { n, i -> i to before[named.getOrElse(n + 1) { paras.size }] - before[i] }.toMap()
-            return named.groupBy { (chapterLine.find(paras[it].text)?.value ?: paras[it].text).lowercase() }
-                .map { (_, same) -> same.maxBy { body.getValue(it) } }.sorted().map { Chapter(title(it), it) }
+            fun head(i: Int) = (chapterLine.find(paras[i].text)?.value ?: paras[i].text).lowercase()
+            val real = named.groupBy(::head).map { (_, same) -> same.maxBy { body.getValue(it) } }.toMutableSet()
+            // Numbering may start again in each part, or in each book of a collection. Such a run is about as long as the others.
+            named.filter { chapterLine.containsMatchIn(paras[it].text) }.groupBy { head(it).substringBefore(' ') }.values.forEach { kind ->
+                val runs = ArrayList<MutableList<Int>>()
+                kind.forEach { i ->
+                    val restart = firstNumeral.containsMatchIn(head(i)) && runs.lastOrNull()?.any { !firstNumeral.containsMatchIn(head(it)) } == true
+                    if (runs.isEmpty() || restart) runs += ArrayList<Int>()
+                    runs.last() += i
+                }
+                val lengths = runs.map { r -> r.sumOf { body.getValue(it) } }
+                val long = runs.filterIndexed { n, r -> r.map(::head).distinct().size >= 2 && lengths[n] > 0 && lengths[n] >= lengths.max() / 4 }
+                if (long.size >= 2) long.forEach { r -> real += r.groupBy(::head).values.map { same -> same.maxBy { body.getValue(it) } } }
+            }
+            return real.sorted().map { Chapter(title(it), it) }
         }
         // Otherwise accept headings numbered 1, 2, 3… that are far enough apart not to be a list.
         val run = ArrayList<Int>()
@@ -269,6 +312,17 @@ object TextProcessing {
         val t = squash(s.replace(url, "link").replace(citation, "")
             .replace(Regex("""[•▪●◦■□►*_#|<>{}~^\\]+"""), " ").replace(Regex("""[.·…]{3,}"""), "… "))
         return if (t.any { it.isLetterOrDigit() }) t else ""
+    }
+
+    /** Range of the whole words from one character to another, in either direction. */
+    fun wordsBetween(text: String, from: Int, to: Int): IntRange? {
+        if (text.isEmpty()) return null
+        var a = minOf(from, to).coerceIn(text.indices); var b = maxOf(from, to).coerceIn(text.indices)
+        while (a > 0 && !text[a].isWhitespace() && !text[a - 1].isWhitespace()) a--
+        while (b < text.length - 1 && !text[b].isWhitespace() && !text[b + 1].isWhitespace()) b++
+        while (a < b && text[a].isWhitespace()) a++
+        while (b > a && text[b].isWhitespace()) b--
+        return if (text[a].isWhitespace()) null else a..b
     }
 
     /** Range of the word at [fraction] of the way through the sentence. */

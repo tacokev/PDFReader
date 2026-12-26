@@ -136,16 +136,26 @@ object Importer {
 
     // ---- PDF ----
 
-    private val numbering = Regex("""^[\dA-Z]?[\d.]*\s+""")
-
     private fun configure(s: PDFTextStripper) = s.apply {
         lineSeparator = "\n"; paragraphStart = TextProcessing.PARA.toString(); paragraphEnd = "\n"
+    }
+
+    private fun readOutline(doc: PDDocument): List<OutlineEntry> = runCatching {
+        fun entry(item: PDOutlineItem): OutlineEntry = OutlineEntry(TextProcessing.squash(item.title.orEmpty()),
+            runCatching { item.findDestinationPage(doc) }.getOrNull()?.let(doc.pages::indexOf) ?: -1, item.children().map(::entry))
+        doc.documentCatalog.documentOutline?.children()?.map(::entry).orEmpty()
+    }.getOrDefault(emptyList())
+
+    /** Reads only the contents list of a PDF that is already in the library. */
+    fun chapters(ctx: Context, file: File, paras: List<Para>): List<Chapter> {
+        PDFBoxResourceLoader.init(ctx)
+        return PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(ctx.cacheDir)).use { TextProcessing.outlineChapters(readOutline(it), paras) }
     }
 
     private fun pdf(ctx: Context, file: File, fallbackTitle: String, dir: File, progress: (String) -> Unit): Imported {
         PDFBoxResourceLoader.init(ctx)
         val pages = ArrayList<String>()
-        val outline = ArrayList<Pair<String, Int>>()
+        var outline = emptyList<OutlineEntry>()
         var title = fallbackTitle
         PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(ctx.cacheDir)).use { doc ->
             val upright = configure(object : PDFTextStripper() {
@@ -173,15 +183,7 @@ object Importer {
             doc.documentInformation?.title?.let(TextProcessing::squash)
                 ?.takeIf { it.length in 4..150 && ' ' in it && !it.startsWith("Microsoft Word") && !it.contains("untitled", true) }
                 ?.let { title = it }
-            runCatching {
-                fun pageOf(item: PDOutlineItem) = runCatching { item.findDestinationPage(doc) }.getOrNull()?.let(doc.pages::indexOf) ?: -1
-                // Skip entries that lead nowhere, such as links to the publisher.
-                var items = doc.documentCatalog.documentOutline?.children()?.toList().orEmpty().filter { it.hasChildren() || pageOf(it) >= 0 }
-                // The book title is often the only real entry, with the chapters beneath it.
-                while (items.size in 1..2 && items.any { it.hasChildren() })
-                    items = items.flatMap { if (it.hasChildren()) it.children().toList() else listOf(it) }
-                items.forEach { outline += TextProcessing.squash(it.title.orEmpty()) to pageOf(it) }
-            }
+            outline = readOutline(doc)
         }
         ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
             PdfRenderer(fd).use { r ->
@@ -196,13 +198,7 @@ object Importer {
             }
         }
         val paras = TextProcessing.cleanPages(TextProcessing.splitAtGaps(pages))
-        val chapters = outline.filter { it.first.isNotEmpty() && it.second >= 0 }.mapNotNull { (t, page) ->
-            // Several entries can share a page, so look for the heading itself first.
-            val exact = paras.indexOfFirst { it.page == page && it.text.replace(numbering, "").startsWith(t.replace(numbering, ""), ignoreCase = true) }
-            val para = if (exact >= 0) exact else paras.indexOfFirst { it.page >= page }
-            if (para < 0) null else Chapter(t, para)
-        }.distinctBy { it.para }.sortedBy { it.para }
-        return Imported(title, "PDF", Content(paras, chapters))
+        return Imported(title, "PDF", Content(paras, TextProcessing.outlineChapters(outline, paras)))
     }
 
     fun render(r: PdfRenderer, index: Int, width: Int): Bitmap = r.openPage(index).use { page ->

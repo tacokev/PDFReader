@@ -26,8 +26,8 @@ android {
         applicationId = "com.example.pdfreader"
         minSdk = 29
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
         providers.gradleProperty("testVersion").orNull?.takeIf { idSuffix != null }?.let { versionName = it; versionCode = 1 }
         buildConfigField("String", "UPDATE_FEED", "\"$feed\"")
         manifestPlaceholders["cleartext"] = feed.startsWith("http:").toString()

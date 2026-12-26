@@ -128,4 +128,48 @@ class TextProcessingTest {
         val page = texts.mapIndexed { i, t -> TextProcessing.lineAt(50f + i * 12) + t }.joinToString("\n")
         assertEquals(3, TextProcessing.cleanPages(TextProcessing.splitAtGaps(listOf(page))).size)
     }
+
+    @Test fun findsChaptersNestedInACollection() {
+        fun book(name: String, page: Int) = OutlineEntry(name, page, (1..3).map { OutlineEntry("$it. $name $it", page + it) })
+        val outline = listOf(OutlineEntry("Copyright", 0), book("Humility", 1), book("Surrender", 5))
+        val paras = (0..8).map { Para("Text of page $it.", it) }
+        assertEquals(listOf("Copyright", "Humility", "1. Humility 1", "2. Humility 2", "3. Humility 3", "Surrender", "1. Surrender 1", "2. Surrender 2", "3. Surrender 3"),
+            TextProcessing.outlineChapters(outline, paras).map { it.title })
+    }
+
+    @Test fun leavesSectionsOutOfTheChapterList() {
+        val outline = (1..4).map { c -> OutlineEntry("$c Topic", c, (1..3).map { OutlineEntry("$c.$it Section", c) }) }
+        assertEquals(4, TextProcessing.outlineChapters(outline, (1..4).flatMap { p -> List(5) { Para("Text $it", p) } }).size)
+        val plain = listOf("Intro", "Method", "Results").mapIndexed { i, t -> OutlineEntry(t, i, listOf(OutlineEntry("Detail", i), OutlineEntry("More", i))) }
+        assertEquals(3, TextProcessing.outlineChapters(plain, (0..2).flatMap { p -> List(3) { Para("Text $it", p) } }).size)
+    }
+
+    @Test fun numberingMayStartAgain() {
+        val c = chapters("Chapter 1", "Chapter 2", "Chapter 1", body, "Chapter 2", body, "Chapter 1", body, "Chapter 2", body)
+        assertEquals(listOf(2, 4, 6, 8), c.map { it.para })
+    }
+
+    @Test fun shortNotesForEachChapterAreNotChapters() {
+        val note = Para("See the letters.")
+        assertEquals(listOf(0, 2), chapters("Chapter 1", body, "Chapter 2", body, "Chapter 1", note, "Chapter 2", note).map { it.para })
+    }
+
+    @Test fun highlightsJoinOrReplaceEachOther() {
+        val m = Marks().highlight(Highlight(0, 0, 10, 0)).highlight(Highlight(0, 5, 20, 0))
+        assertEquals(listOf(Highlight(0, 0, 20, 0)), m.highlights)
+        assertEquals(listOf(Highlight(0, 0, 5, 0), Highlight(0, 5, 8, 1), Highlight(0, 8, 20, 0)), m.highlight(Highlight(0, 5, 8, 1)).highlights)
+        assertEquals(m, m.clear(1, 0, 20)); assertTrue(m.clear(0, 19, 25).highlights.isEmpty())
+    }
+
+    @Test fun bookmarkTogglesPerSentence() {
+        val m = Marks().toggleBookmark(Sentence(2, 10, 20)).toggleBookmark(Sentence(1, 0, 5))
+        assertEquals(listOf(Bookmark(1, 0), Bookmark(2, 10)), m.bookmarks)
+        assertEquals(listOf(Bookmark(1, 0)), m.toggleBookmark(Sentence(2, 10, 20)).bookmarks)
+    }
+
+    @Test fun choosesWholeWords() {
+        val t = "Hello big world"
+        assertEquals(0..8, TextProcessing.wordsBetween(t, 7, 2)); assertEquals(10..14, TextProcessing.wordsBetween(t, 9, 40))
+        assertEquals(null, TextProcessing.wordsBetween("", 0, 0))
+    }
 }

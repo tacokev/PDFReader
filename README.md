@@ -5,6 +5,7 @@ An Android app that reads documents aloud with voices that run entirely on the p
 - **Import:** PDF (including scanned pages), EPUB, DOCX, HTML, Markdown, text, photos, pasted text and web links
 - **Voices:** 10 voices and 31 languages, using [Supertonic 3](https://github.com/supertone-inc/supertonic) through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
 - **Reading:** sentence and word highlighting; start from any sentence, chapter or PDF page
+- **Marks:** bookmark the sentence being read; press and hold text to highlight it in one of four colours
 - **Playback:** 0.5–3x speed, sleep timer, background playback, lock screen controls
 - **Updates:** checks this repository's releases once a day (can be turned off in Settings) and installs new versions from inside the app
 

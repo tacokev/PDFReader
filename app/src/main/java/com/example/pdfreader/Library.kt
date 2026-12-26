@@ -47,6 +47,12 @@ class Doc(val content: Content, lang: String) {
 
     fun firstSentence(para: Int) = firstOfPara[para.coerceIn(0, content.paras.size)]
     fun sentencesOf(para: Int) = firstOfPara[para] until firstOfPara[para + 1]
+    /** The sentence that holds a character of a paragraph. */
+    fun sentenceAt(para: Int, offset: Int): Int {
+        if (para !in content.paras.indices) return 0
+        val range = sentencesOf(para)
+        return range.firstOrNull { offset < sentences[it].end } ?: range.last.coerceAtLeast(0)
+    }
     fun charsFrom(sentence: Int) = charsBefore.last() - charsBefore[sentence.coerceIn(0, sentences.size)]
     /** First sentence on or after a PDF page, or null when only blank pages follow. */
     fun firstSentenceOfPage(page: Int) = content.paras.indexOfFirst { it.page >= page }.takeIf { it >= 0 }?.let(::firstSentence)?.takeIf { it < sentences.size }
@@ -62,8 +68,11 @@ object Library {
     val loaded = MutableStateFlow(false)
     val importing = MutableStateFlow(ImportState())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Bookmarks and highlights of the books opened so far. */
+    val marks = MutableStateFlow<Map<String, Marks>>(emptyMap())
     private val importLock = Mutex()
     private val writeLock = Any()
+    private const val CONTENT_VERSION = 2
     private lateinit var app: Context
     private val root get() = File(app.filesDir, "books")
 
@@ -99,7 +108,7 @@ object Library {
                     progress("Preparing…")
                     val encoded = encode(r.content)
                     // Adding the same thing twice opens the copy that is already there.
-                    val same = books.value.find { b -> b.kind == r.kind && runCatching { File(dir(b.id), "content.json").readText() }.getOrNull() == encoded }
+                    val same = books.value.find { b -> b.kind == r.kind && runCatching { textOf(File(dir(b.id), "content.json").readText()) }.getOrNull() == textOf(encoded) }
                     if (same != null) {
                         dir.deleteRecursively()
                         importing.value = ImportState(finishedId = same.id)
@@ -127,7 +136,18 @@ object Library {
         val o = JSONObject(File(dir(book.id), "content.json").readText())
         val ps = o.getJSONArray("paras"); val cs = o.getJSONArray("chapters")
         val paras = List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } }
-        val chapters = List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } }
+        var chapters = List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } }
+        // Books added by an older version may lack chapters that were nested in the PDF's contents list.
+        if (book.kind == "PDF" && o.optInt("version") < CONTENT_VERSION) runCatching {
+            Importer.chapters(app, pdf(book.id), paras).let { if (it.isNotEmpty()) chapters = it }
+            replace(book.id, "content", encode(Content(paras, chapters)))
+        }.onFailure { android.util.Log.w("Library", "Chapters not refreshed", it) }
+        if (book.id !in marks.value) {
+            val saved = File(dir(book.id), "marks.json")
+            val read = if (!saved.exists()) Marks() else runCatching { Marks.decode(saved.readText()) }
+                .getOrElse { android.util.Log.w("Library", "Marks not readable", it); Marks() }
+            marks.update { if (book.id in it) it else it + (book.id to read) }
+        }
         return Doc(Content(paras, TextProcessing.bestChapters(chapters, paras)), book.lang)
     }
 
@@ -136,7 +156,14 @@ object Library {
         scope.launch { books.value.find { it.id == id }?.let(::writeMeta) }
     }
 
+    fun mark(id: String, edit: (Marks) -> Marks) {
+        marks.update { all -> all[id]?.let { all + (id to edit(it)) } ?: all }
+        // Whichever write runs last saves the newest state.
+        scope.launch { synchronized(writeLock) { runCatching { marks.value[id]?.let { replace(id, "marks", it.encode()) } } }.onFailure { android.util.Log.w("Library", "Marks not saved", it) } }
+    }
+
     fun delete(id: String) {
+        marks.update { it - id }
         books.update { list -> list.filterNot { it.id == id } }
         scope.launch { synchronized(writeLock) { dir(id).deleteRecursively() } }
     }
@@ -144,7 +171,19 @@ object Library {
     private fun encode(c: Content) = JSONObject()
         .put("paras", JSONArray().apply { c.paras.forEach { put(JSONArray().put(it.text).put(it.page).put(if (it.heading) 1 else 0)) } })
         .put("chapters", JSONArray().apply { c.chapters.forEach { put(JSONArray().put(it.title).put(it.para)) } })
+        .put("version", CONTENT_VERSION)
         .toString()
+
+    /** Encoded paragraphs without the chapters, which may be found differently by another version. */
+    private fun textOf(encoded: String) = encoded.substringBeforeLast("\"chapters\":")
+
+    private fun replace(id: String, name: String, text: String) = synchronized(writeLock) {
+        val dir = dir(id)
+        if (!dir.exists()) return@synchronized
+        val tmp = File(dir, "$name.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(File(dir, "$name.json"))) throw java.io.IOException("Couldn't save $name")
+    }
 
     private fun writeMeta(b: Book) = synchronized(writeLock) {
         val dir = dir(b.id)
