@@ -223,6 +223,28 @@ object Importer {
         } finally { client.close() }
     }
 
+    /** The letters on a scanned page and where they are, in the same order as [ocr] gives them. */
+    fun ocrLetters(bmp: Bitmap): PageText {
+        val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        try {
+            val letters = StringBuilder(); val boxes = ArrayList<Box>()
+            for (block in Tasks.await(client.process(InputImage.fromBitmap(bmp, 0))).textBlocks) for (line in block.lines) for (word in line.elements) {
+                val r = word.boundingBox ?: continue
+                val w = bmp.width.toFloat(); val h = bmp.height.toFloat()
+                val text = PageMatcher.plain(word.text)
+                val symbols = word.symbols.flatMap { s -> PageMatcher.plain(s.text).map { it to s.boundingBox } }
+                letters.append(text)
+                val exact = symbols.map { it.first }.joinToString("") == text
+                // The word's own height keeps the marking even along a line.
+                text.indices.forEach { i ->
+                    val x = if (exact) symbols[i].second ?: r else r
+                    boxes += Box(x.left / w, r.top / h, x.right / w, r.bottom / h)
+                }
+            }
+            return PageText(letters.toString(), boxes)
+        } finally { client.close() }
+    }
+
     private fun decodeScaled(source: android.graphics.ImageDecoder.Source, max: Int) =
         android.graphics.ImageDecoder.decodeBitmap(source) { d, info, _ ->
             d.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE

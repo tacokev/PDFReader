@@ -41,6 +41,29 @@ class DeviceTest {
 
     @Test fun readsScannedPdf() { assertTrue(textOf(pdf(true)).contains("river was calm")) }
 
+    /** A highlight must cover its words on the page, and nothing else, in a picture made for printing. */
+    private fun highlightsWord(scanned: Boolean) = runBlocking {
+        val f = pdf(scanned)
+        // Importing moves nothing: the page text is read from the copy it keeps.
+        val paras = Importer.fromUri(ctx, Uri.fromFile(f), dir) {}.content.paras
+        val p = paras.indexOfFirst { "calm" in it.text }
+        val at = paras[p].text.indexOf("calm")
+        val source = PdfSource(ctx, File(dir, "source.pdf"))
+        try {
+            val (color, box) = source.highlights(0, paras, listOf(Highlight(p, at, at + 4, 1))).single()
+            assertEquals(1, color)
+            val paint = Paint().apply { textSize = 24f }
+            val left = 60 + paint.measureText("The river was "); val right = left + paint.measureText("calm")
+            assertEquals(left / 595, box.left, 0.008f); assertEquals(right / 595, box.right, 0.008f)
+            assertTrue("$box", box.top in 0.11f..0.125f && box.bottom in 0.14f..0.152f)
+            val print = source.forPrint(0, paras, listOf(Highlight(p, at, at + 4, 0)), listOf(Color.YELLOW))!!
+            fun yellow(x: Float) = print.getPixel((x * print.width).toInt(), ((box.top + 0.002f) * print.height).toInt()) == Color.YELLOW
+            assertTrue(yellow((box.left + box.right) / 2)); assertTrue(!yellow(box.left - 0.02f)); assertTrue(!yellow(box.right + 0.02f))
+        } finally { source.close() }
+    }
+    @Test fun highlightsTextPdf() = highlightsWord(false)
+    @Test fun highlightsScannedPdf() = highlightsWord(true)
+
     @Test fun voiceProducesAudioInManyLanguages() = runBlocking {
         VoiceModel.init(ctx)
         org.junit.Assume.assumeTrue("voices not downloaded", VoiceModel.state.value.ready)

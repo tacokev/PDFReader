@@ -17,6 +17,7 @@ mlkitText = "16.0.1"
 sherpaOnnx = "2.0.4"
 
 [libraries]
+androidx-print = { group = "androidx.print", name = "print", version = "1.0.0" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }

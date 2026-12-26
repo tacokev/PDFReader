@@ -88,6 +88,19 @@ class MainActivity : ComponentActivity() {
             }
         }
         VoiceDownloadSheet()
+        val export by AudioExport.state.collectAsStateWithLifecycle()
+        val saved = export.saved
+        if (saved != null || export.error != null) {
+            val close = { AudioExport.state.value = ExportState() }
+            AlertDialog(close, title = { Text(if (saved != null) "Audio saved" else "Couldn't save the audio") },
+                text = { Text(export.error ?: "“${export.title}” is in ${AudioExport.folder} on this phone.") },
+                confirmButton = { TextButton(close) { Text("OK") } },
+                dismissButton = if (saved == null) null else ({ TextButton({
+                    runCatching { startActivity(AudioExport.view(saved)) }
+                        .onFailure { Toast.makeText(this@MainActivity, "No app was found to play it.", Toast.LENGTH_SHORT).show() }
+                    close()
+                }) { Text("Play") } }))
+        }
         importing.error?.let { e ->
             AlertDialog({ Library.importing.value = ImportState() }, title = { Text("Couldn't add that") }, text = { Text(e) },
                 confirmButton = { TextButton({ Library.importing.value = ImportState() }) { Text("OK") } })

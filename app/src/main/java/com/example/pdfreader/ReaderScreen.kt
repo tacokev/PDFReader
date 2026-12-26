@@ -2,9 +2,9 @@ package com.example.pdfreader
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.util.Log
+import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.*
@@ -30,13 +30,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -57,14 +61,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.print.PrintHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,7 +102,7 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
 
     Box(Modifier.fillMaxSize().background(page)) {
         if (doc != null) AnimatedContent(pages, transitionSpec = { (fadeIn(tween(220)) + scaleIn(tween(220), 0.97f)) togetherWith fadeOut(tween(140)) }, label = "view") {
-            if (it) PdfPages(id, doc, doc.pageOf(player.sentence), picks, top, panel)
+            if (it) PdfPages(id, doc, marks, doc.pageOf(player.sentence), picks, top, panel)
             else TextPages(id, doc, marks, player, size, picks, top, panel)
         } else if (failed) Text("This document couldn't be loaded.", Modifier.align(Alignment.Center), color = palette.muted)
         else Orb(player.voice, 56.dp, active = true, modifier = Modifier.align(Alignment.Center))
@@ -110,6 +115,7 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
             Row(Modifier.floating(CircleShape).height(46.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (book?.kind == "PDF") TopAction({ pages = !pages }) { Text(if (pages) "Text" else "Pages", style = MaterialTheme.typography.titleSmall, color = palette.ink) }
                 TopAction({ sheet = "look" }) { Text("Aa", style = MaterialTheme.typography.titleMedium, color = palette.ink) }
+                if (doc != null) TopAction({ sheet = "save" }) { Ico(R.drawable.ic_download, "Save audio", Modifier.size(22.dp)) }
                 if (doc != null && (book?.kind == "PDF" || doc.content.chapters.isNotEmpty())) TopAction({ sheet = "chapters" }) { Ico(R.drawable.ic_list, "Contents", Modifier.size(22.dp)) }
             }
         }
@@ -126,6 +132,7 @@ fun ReaderScreen(id: String, onBack: () -> Unit) {
             "voice" -> VoiceSheet(player)
             "speed" -> SpeedSheet(player.speed)
             "sleep" -> SleepSheet(doc, player) { sheet = "" }
+            "save" -> book?.let { ExportSheet(it) { sheet = "" } }
             "look" -> LookSheet(size, { size = it }) { prefs.edit().putFloat("size", size).apply() }
             "chapters" -> ContentsSheet(id, doc, player, book?.kind == "PDF") { Player.seekTo(it, play = true); picks++; sheet = "" }
             "marks" -> MarksSheet(id, doc, marks, book?.kind == "PDF") { Player.seekTo(it, play = true); picks++; sheet = "" }
@@ -218,6 +225,9 @@ private fun MarkRow(text: String, place: String, kind: String, onPick: () -> Uni
 
 /** Highlighter colours. Green is left out because it marks the sentence being read. */
 private val markColors = listOf("Yellow" to Color(0xFFFFC928), "Blue" to Color(0xFF3FA9FF), "Pink" to Color(0xFFFF5FA2), "Purple" to Color(0xFFA06BFF))
+
+/** The same colours as ink on white paper, for PDF pages. */
+private val inks = markColors.map { lerp(Color.White, it.second, 0.5f) }
 
 @Composable
 private fun TopAction(onClick: () -> Unit, content: @Composable () -> Unit) =
@@ -540,22 +550,11 @@ private fun Paragraph(doc: Doc, index: Int, para: Para, active: Int?, size: Floa
         onTextLayout = { layout = it })
 }
 
-private class PdfSource(id: String) {
-    private val lock = Mutex()
-    private val fd = ParcelFileDescriptor.open(Library.pdf(id), ParcelFileDescriptor.MODE_READ_ONLY)
-    private val renderer = PdfRenderer(fd)
-    private var closed = false
-    val count = renderer.pageCount
-    suspend fun page(i: Int, width: Int): Bitmap? = withContext(Dispatchers.IO) {
-        lock.withLock { if (closed) null else runCatching { Importer.render(renderer, i, width) }.getOrNull() }
-    }
-    suspend fun close() = lock.withLock { closed = true; renderer.close(); fd.close() }
-}
-
 @Composable
 private fun rememberPdf(id: String): PdfSource? {
+    val ctx = LocalContext.current.applicationContext
     val source by produceState<PdfSource?>(null, id) {
-        val s = withContext(Dispatchers.IO) { runCatching { PdfSource(id) }.getOrNull() }
+        val s = withContext(Dispatchers.IO) { runCatching { PdfSource(ctx, Library.pdf(id)) }.getOrNull() }
         value = s
         try { awaitCancellation() } finally { withContext(NonCancellable) { s?.close() } }
     }
@@ -563,18 +562,25 @@ private fun rememberPdf(id: String): PdfSource? {
 }
 
 @Composable
-private fun PdfPage(source: PdfSource, index: Int, width: Int, modifier: Modifier = Modifier) {
+private fun PdfPage(source: PdfSource, index: Int, width: Int, modifier: Modifier = Modifier, marks: List<Pair<Int, Box>> = emptyList()) {
     val bitmap by produceState<Bitmap?>(null, source, index, width) { value = source.page(index, width) }
     val b = bitmap
     val shape = RoundedCornerShape(12.dp)
-    if (b != null) Image(remember(b) { b.asImageBitmap() }, "Page ${index + 1}", modifier.fillMaxWidth().floating(shape, 4.dp).clip(shape), contentScale = ContentScale.FillWidth)
+    if (b != null) Image(remember(b) { b.asImageBitmap() }, "Page ${index + 1}", modifier.fillMaxWidth().floating(shape, 4.dp).clip(shape).drawWithContent {
+        drawContent()
+        for ((c, m) in marks) drawRect(inks[c.coerceIn(inks.indices)], Offset(m.left * size.width, m.top * size.height),
+            androidx.compose.ui.geometry.Size((m.right - m.left) * size.width, (m.bottom - m.top) * size.height), blendMode = BlendMode.Multiply)
+    }, contentScale = ContentScale.FillWidth)
     else Box(modifier.fillMaxWidth().aspectRatio(0.75f).clip(shape).background(Color.White))
 }
 
-/** The original pages. Tapping one selects it and offers to read from there. */
+/** The original pages with their highlights. Tapping one selects it and offers to read from there or print it. */
 @Composable
-private fun PdfPages(id: String, doc: Doc, current: Int, picks: Int, top: Dp, bottom: Dp) {
+private fun PdfPages(id: String, doc: Doc, marks: Marks, current: Int, picks: Int, top: Dp, bottom: Dp) {
     val src = rememberPdf(id) ?: return
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var printing by remember { mutableStateOf(false) }
     var selected by rememberSaveable(id, picks) { mutableStateOf<Int?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = constraints.maxWidth
@@ -589,8 +595,9 @@ private fun PdfPages(id: String, doc: Doc, current: Int, picks: Int, top: Dp, bo
         LazyColumn(state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = top + 8.dp, bottom = bottom + 80.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(src.count) { i ->
                 val edge by animateDpAsState(if (selected == i) 4.dp else 0.dp, spring(0.6f, 500f), label = "edge")
+                val painted by produceState(emptyList<Pair<Int, Box>>(), src, i, marks.highlights) { value = src.highlights(i, doc.content.paras, marks.highlights) }
                 PdfPage(src, i, width, Modifier.bounce(0.985f) { selected = if (selected == i) null else i }
-                    .then(if (edge > 0.dp) Modifier.border(edge, palette.word, RoundedCornerShape(12.dp)) else Modifier))
+                    .then(if (edge > 0.dp) Modifier.border(edge, palette.word, RoundedCornerShape(12.dp)) else Modifier), painted)
             }
         }
         // Keep the last choice while the button slides away.
@@ -599,10 +606,29 @@ private fun PdfPages(id: String, doc: Doc, current: Int, picks: Int, top: Dp, bo
         val sentence = remember(doc, last) { doc.firstSentenceOfPage(last) }
         AnimatedVisibility(selected != null, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 16.dp),
             enter = slideInVertically(spring(0.6f, 450f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.padding(8.dp).bounce(enabled = sentence != null) { sentence?.let { shown = last; Player.seekTo(it, play = true) }; selected = null }
                 .clip(CircleShape).background(palette.ink).padding(start = 16.dp, end = 22.dp, top = 13.dp, bottom = 13.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (sentence != null) Ico(R.drawable.ic_play, null, Modifier.padding(end = 6.dp).size(20.dp), palette.page)
                 Text(if (sentence != null) "Read from page ${last + 1}" else "No text from here on", style = MaterialTheme.typography.titleSmall, color = palette.page)
+            }
+            Box(Modifier.bounce(0.88f, !printing) {
+                printing = true
+                scope.launch {
+                    try {
+                        val picture = src.forPrint(last, doc.content.paras, marks.highlights, inks.map { it.toArgb() }) ?: error("page not rendered")
+                        val title = Library.books.value.find { it.id == id }?.title ?: "Document"
+                        PrintHelper(ctx).apply { scaleMode = PrintHelper.SCALE_MODE_FIT }.printBitmap("$title - page ${last + 1}", picture)
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Throwable) {
+                        Log.w("Reader", "Page not printed", e)
+                        Toast.makeText(ctx, "This page couldn't be printed.", Toast.LENGTH_SHORT).show()
+                    } finally { printing = false }
+                }
+            }.clip(CircleShape).background(palette.ink).size(48.dp), Alignment.Center) {
+                if (printing) CircularProgressIndicator(Modifier.size(22.dp), palette.page, 2.dp)
+                else Ico(R.drawable.ic_print, "Print page ${last + 1}", Modifier.size(22.dp), palette.page)
+            }
             }
         }
     }

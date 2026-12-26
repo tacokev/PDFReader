@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 data class PlayState(
     val bookId: String? = null,
@@ -62,6 +63,11 @@ object Player {
     private lateinit var app: Context
     private val prefs by lazy { app.getSharedPreferences("player", Context.MODE_PRIVATE) }
     private val audio by lazy { app.getSystemService(AudioManager::class.java) }
+    private val voicing = AtomicInteger()
+    /** Clips that are ready but not yet being written out. */
+    @Volatile private var ahead = AtomicInteger()
+    /** True while playback has little audio in hand and should have the voice to itself. */
+    val needsVoice get() = state.value.buffering || (voicing.get() > 0 && ahead.get() < 2)
     private var job: Job? = null
     private var track: AudioTrack? = null
     private var preview: Job? = null
@@ -221,20 +227,21 @@ object Player {
     private suspend fun stream(doc: Doc, from: Int, lang: String, voice: Int, rate: Int, t: AudioTrack) = coroutineScope {
         val clips = Channel<Clip>(3)
         val segments = CopyOnWriteArrayList<Segment>()
+        val ready = AtomicInteger().also { ahead = it }
         val list = doc.sentences
 
         launch(Dispatchers.Default) {
             for (i in from until list.size) {
-                val s = list[i]
-                val text = doc.content.paras[s.para].text.substring(s.start, s.end)
-                val endOfPara = i + 1 >= list.size || list[i + 1].para != s.para
+                val text = doc.textOf(i)
                 // Start speaking sooner by voicing the first sentence clause by clause.
                 val parts = if (i == from) TextProcessing.clauses(text) else listOf(text)
                 var at = 0
                 parts.forEachIndexed { n, part ->
                     val fast = i == from || state.value.speed > 1.5f
-                    val samples = Tts.speak(app, part, lang, voice, if (fast) Tts.FAST else Tts.FINE)
-                    val gap = if (n < parts.size - 1) 0.02f else if (endOfPara) 0.45f else 0.12f
+                    voicing.incrementAndGet()
+                    val samples = try { Tts.speak(app, part, lang, voice, if (fast) Tts.FAST else Tts.FINE) } finally { voicing.decrementAndGet() }
+                    val gap = if (n < parts.size - 1) 0.02f else doc.pauseAfter(i)
+                    ready.incrementAndGet()
                     clips.send(Clip(i, samples, (rate * gap).toInt(), at.toFloat() / text.length, (at + part.length).toFloat() / text.length))
                     at += part.length
                 }
@@ -245,6 +252,7 @@ object Player {
         val writer = launch(Dispatchers.Default) {
             var written = 0L
             for (clip in clips) {
+                ready.decrementAndGet()
                 segments += Segment(clip, written)
                 for (data in arrayOf(clip.samples, FloatArray(clip.gap))) {
                     var at = 0

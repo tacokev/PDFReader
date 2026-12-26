@@ -38,6 +38,7 @@ fun LibraryScreen(importing: ImportState, list: LazyListState, onSettings: () ->
     val books by Library.books.collectAsStateWithLifecycle()
     val loaded by Library.loaded.collectAsStateWithLifecycle()
     val player by Player.state.collectAsStateWithLifecycle()
+    val export by AudioExport.state.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
     var sheet by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
@@ -86,6 +87,7 @@ fun LibraryScreen(importing: ImportState, list: LazyListState, onSettings: () ->
                     }
                 }
             }
+            if (export.running) item(key = "export") { ExportCard(export, Modifier.animateItem()) }
             if (resume != null && query.isBlank()) {
                 item(key = "resume-title") { Section("Continue listening", Modifier.animateItem()) }
                 item(key = "resume") {
@@ -191,10 +193,12 @@ private fun SearchField(value: String, onChange: (String) -> Unit) {
         })
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BookRow(book: Book, modifier: Modifier, onOpen: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     Row(modifier.fillMaxWidth().bounce(0.98f, onClick = onOpen).padding(start = 20.dp, end = 8.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
         Cover(book, 52.dp)
@@ -205,11 +209,14 @@ private fun BookRow(book: Book, modifier: Modifier, onOpen: () -> Unit) {
         Box {
             IconButton({ menu = true }) { Ico(R.drawable.ic_more, "Options for ${book.title}", tint = palette.muted) }
             DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(20.dp), containerColor = palette.card) {
+                DropdownMenuItem({ Text("Save audio") }, { menu = false; saving = true })
                 DropdownMenuItem({ Text("Rename") }, { menu = false; renaming = true })
                 DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = true })
             }
         }
     }
+    if (saving) ModalBottomSheet({ saving = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = palette.card, shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)) { ExportSheet(book) { saving = false } }
     if (renaming) {
         var name by remember { mutableStateOf(book.title) }
         AlertDialog({ renaming = false }, title = { Text("Rename") }, text = { Field(name, "Title") { name = it } },
@@ -221,6 +228,7 @@ private fun BookRow(book: Book, modifier: Modifier, onOpen: () -> Unit) {
         confirmButton = { TextButton({
             deleting = false
             if (Player.state.value.bookId == book.id) Player.close()
+            if (AudioExport.state.value.let { it.running && it.bookId == book.id }) AudioExport.cancel()
             Library.delete(book.id)
         }) { Text("Delete") } },
         dismissButton = { TextButton({ deleting = false }) { Text("Cancel") } })

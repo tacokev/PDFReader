@@ -26,8 +26,8 @@ android {
         applicationId = "com.example.pdfreader"
         minSdk = 29
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
         providers.gradleProperty("testVersion").orNull?.takeIf { idSuffix != null }?.let { versionName = it; versionCode = 1 }
         buildConfigField("String", "UPDATE_FEED", "\"$feed\"")
         manifestPlaceholders["cleartext"] = feed.startsWith("http:").toString()
@@ -83,6 +83,7 @@ dependencies {
     implementation(libs.jsoup)
     implementation(libs.mlkit.text.recognition)
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.print)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)

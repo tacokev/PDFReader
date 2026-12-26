@@ -57,6 +57,11 @@ class Doc(val content: Content, lang: String) {
     /** First sentence on or after a PDF page, or null when only blank pages follow. */
     fun firstSentenceOfPage(page: Int) = content.paras.indexOfFirst { it.page >= page }.takeIf { it >= 0 }?.let(::firstSentence)?.takeIf { it < sentences.size }
     fun pageOf(sentence: Int) = sentences.getOrNull(sentence)?.let { content.paras[it.para].page } ?: 0
+    fun sentencesOfChapter(chapter: Int) = firstSentence(content.chapters[chapter].para) until
+        (content.chapters.getOrNull(chapter + 1)?.let { firstSentence(it.para) } ?: sentences.size)
+    fun textOf(sentence: Int) = sentences[sentence].let { content.paras[it.para].text.substring(it.start, it.end) }
+    /** Seconds of silence after a sentence; longer at the end of a paragraph. */
+    fun pauseAfter(sentence: Int) = if (sentences.getOrNull(sentence + 1)?.para != sentences[sentence].para) 0.45f else 0.12f
     fun chapterOf(para: Int) = content.chapters.indexOfLast { it.para <= para }
 }
 

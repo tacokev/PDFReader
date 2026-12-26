@@ -27,6 +27,7 @@ class PlayerTest {
         val doc = Doc(Content(listOf(Para(text))), "en")
         main {
             Library.init(ctx); Player.init(ctx)
+            Player.fraction.value = 0f
             Player.state.value = Player.state.value.copy(bookId = "test", doc = doc, sentence = 0)
         }
         org.junit.Assume.assumeTrue("voices not downloaded", VoiceModel.state.value.ready)
