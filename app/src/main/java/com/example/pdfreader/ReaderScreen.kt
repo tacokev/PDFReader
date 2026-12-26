@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -38,6 +40,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -61,6 +64,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.print.PrintHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -154,13 +161,13 @@ private fun ContentsSheet(id: String, doc: Doc, player: PlayState, pdf: Boolean,
         if (grid) {
             val source = rememberPdf(id)
             val now = doc.pageOf(player.sentence)
-            if (source != null) LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxWidth(), rememberLazyGridState(now.coerceIn(0, maxOf(0, source.count - 1))),
+            if (source != null) LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxWidth(), rememberLazyGridState(now.coerceIn(0, maxOf(0, source.count(doc.content) - 1))),
                 contentPadding = PaddingValues(bottom = 32.dp, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(source.count) { i ->
+                items(source.count(doc.content)) { i ->
                     val target = remember(doc, i) { doc.firstSentenceOfPage(i) }
                     Column(Modifier.bounce(0.94f, target != null) { target?.let(onPick) }.semantics(mergeDescendants = true) { contentDescription = "Read from page ${i + 1}" },
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        PdfPage(source, i, 300, Modifier.then(if (i == now) Modifier.border(3.dp, palette.word, RoundedCornerShape(12.dp)) else Modifier))
+                        PdfPage(source, doc.content, i, 300, Modifier.then(if (i == now) Modifier.border(3.dp, palette.word, RoundedCornerShape(12.dp)) else Modifier))
                         Text("${i + 1}", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium, color = if (i == now) palette.ink else palette.muted)
                     }
                 }
@@ -562,8 +569,10 @@ private fun rememberPdf(id: String): PdfSource? {
 }
 
 @Composable
-private fun PdfPage(source: PdfSource, index: Int, width: Int, modifier: Modifier = Modifier, marks: List<Pair<Int, Box>> = emptyList()) {
-    val bitmap by produceState<Bitmap?>(null, source, index, width) { value = source.page(index, width) }
+private fun PdfPage(source: PdfSource, content: Content, index: Int, width: Int, modifier: Modifier = Modifier, marks: List<Pair<Int, Box>> = emptyList()) {
+    val page = source.original(content, index)
+    val patches = content.patches[page].orEmpty()
+    val bitmap by produceState<Bitmap?>(null, source, page, width, patches) { value = source.page(page, width, patches) }
     val b = bitmap
     val shape = RoundedCornerShape(12.dp)
     if (b != null) Image(remember(b) { b.asImageBitmap() }, "Page ${index + 1}", modifier.fillMaxWidth().floating(shape, 4.dp).clip(shape).drawWithContent {
@@ -574,17 +583,22 @@ private fun PdfPage(source: PdfSource, index: Int, width: Int, modifier: Modifie
     else Box(modifier.fillMaxWidth().aspectRatio(0.75f).clip(shape).background(Color.White))
 }
 
-/** The original pages with their highlights. Tapping one selects it and offers to read from there or print it. */
+/** The original pages with their highlights. Tapping one selects it and offers to read from there, print, edit or delete it. */
 @Composable
 private fun PdfPages(id: String, doc: Doc, marks: Marks, current: Int, picks: Int, top: Dp, bottom: Dp) {
     val src = rememberPdf(id) ?: return
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val content = doc.content
+    val count = src.count(content)
     var printing by remember { mutableStateOf(false) }
+    var changing by remember { mutableStateOf(false) }
+    var deleting by rememberSaveable(id) { mutableStateOf<Int?>(null) }
+    var editing by rememberSaveable(id) { mutableStateOf<Int?>(null) }
     var selected by rememberSaveable(id, picks) { mutableStateOf<Int?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = constraints.maxWidth
-        val target = current.coerceIn(0, maxOf(0, src.count - 1))
+        val target = current.coerceIn(0, maxOf(0, count - 1))
         val list = rememberLazyListState(target)
         // Turn the page along with the voice, unless the reader is choosing a page.
         var shown by remember { mutableIntStateOf(target) }
@@ -592,12 +606,64 @@ private fun PdfPages(id: String, doc: Doc, marks: Marks, current: Int, picks: In
         LaunchedEffect(target, selected, picks) {
             if (selected == null && (target != shown || picks != seen)) { shown = target; seen = picks; list.animateScrollToItem(target) }
         }
+
+        // The pencil sits in the page's top corner, which may be out of sight.
+        val corner = with(LocalDensity.current) { 72.dp.roundToPx() }
+        LaunchedEffect(selected) {
+            val i = selected ?: return@LaunchedEffect
+            val info = list.layoutInfo
+            val y = info.visibleItemsInfo.find { it.index == i }?.offset
+            if (y == null || y < 0 || y + corner > info.viewportSize.height - info.beforeContentPadding - info.afterContentPadding) list.animateScrollToItem(i)
+        }
+
+        /** Saves a changed page and lets the voice carry on in the new text. */
+        fun change(failure: String, done: () -> Unit, work: suspend () -> PageChange?) {
+            if (changing) return
+            changing = true
+            scope.launch {
+                try {
+                    // Once begun, a change is finished even if the reader leaves.
+                    withContext(NonCancellable) {
+                        val c = work()
+                        if (c != null) {
+                            val new = withContext(Dispatchers.IO) { Library.save(id, c) }
+                            val old = Player.state.value.takeIf { it.bookId == id }?.sentence ?: Library.books.value.find { it.id == id }?.sentence ?: 0
+                            val at = doc.sentences.getOrNull(old)?.let { c.rewrite.place(it.para, it.start) }
+                            val sentence = (at?.let { new.sentenceAt(it.toPara, it.toStart) } ?: (new.sentences.size - 1)).coerceIn(0, maxOf(0, new.sentences.size - 1))
+                            // Stay at the changed page rather than going back to the one being read.
+                            shown = new.pageOf(sentence).coerceIn(0, maxOf(0, src.count(new.content) - 1))
+                            Player.replace(id, new, sentence)
+                            val first = src.original(new.content, 0)
+                            if (first != src.original(content, 0) || new.content.patches[first] != content.patches[first]) withContext(Dispatchers.IO) {
+                                runCatching { src.page(first, 480, new.content.patches[first].orEmpty())?.let { b -> Library.cover(id).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 85, it) } } }
+                                    .onFailure { Log.w("Reader", "Cover not updated", it) }
+                            }
+                            if (!c.drawn) Toast.makeText(ctx, "Saved, but the page's picture couldn't be updated.", Toast.LENGTH_LONG).show()
+                        }
+                        done()
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Throwable) {
+                    Log.w("Reader", "Page not changed", e)
+                    Toast.makeText(ctx, failure, Toast.LENGTH_SHORT).show()
+                } finally { changing = false }
+            }
+        }
+
         LazyColumn(state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = top + 8.dp, bottom = bottom + 80.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(src.count) { i ->
+            items(count, key = { src.original(content, it) }) { i ->
                 val edge by animateDpAsState(if (selected == i) 4.dp else 0.dp, spring(0.6f, 500f), label = "edge")
-                val painted by produceState(emptyList<Pair<Int, Box>>(), src, i, marks.highlights) { value = src.highlights(i, doc.content.paras, marks.highlights) }
-                PdfPage(src, i, width, Modifier.bounce(0.985f) { selected = if (selected == i) null else i }
-                    .then(if (edge > 0.dp) Modifier.border(edge, palette.word, RoundedCornerShape(12.dp)) else Modifier), painted)
+                val painted by produceState(emptyList<Pair<Int, Box>>(), src, content, i, marks.highlights) { value = src.highlights(i, content, marks.highlights) }
+                Box {
+                    PdfPage(src, content, i, width, Modifier.bounce(0.985f) { selected = if (selected == i) null else i }
+                        .then(if (edge > 0.dp) Modifier.border(edge, palette.word, RoundedCornerShape(12.dp)) else Modifier), painted)
+                    androidx.compose.animation.AnimatedVisibility(selected == i, Modifier.align(Alignment.TopEnd),
+                        enter = scaleIn(spring(0.5f, 500f)) + fadeIn(), exit = scaleOut() + fadeOut()) {
+                        Box(Modifier.padding(12.dp).bounce(0.88f, !changing) { editing = i }.clip(CircleShape).background(palette.ink).size(48.dp), Alignment.Center) {
+                            Ico(R.drawable.ic_write, "Edit the text of page ${i + 1}", Modifier.size(22.dp), palette.page)
+                        }
+                    }
+                }
             }
         }
         // Keep the last choice while the button slides away.
@@ -606,30 +672,90 @@ private fun PdfPages(id: String, doc: Doc, marks: Marks, current: Int, picks: In
         val sentence = remember(doc, last) { doc.firstSentenceOfPage(last) }
         AnimatedVisibility(selected != null, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 16.dp),
             enter = slideInVertically(spring(0.6f, 450f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.padding(8.dp).bounce(enabled = sentence != null) { sentence?.let { shown = last; Player.seekTo(it, play = true) }; selected = null }
-                .clip(CircleShape).background(palette.ink).padding(start = 16.dp, end = 22.dp, top = 13.dp, bottom = 13.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (sentence != null) Ico(R.drawable.ic_play, null, Modifier.padding(end = 6.dp).size(20.dp), palette.page)
-                Text(if (sentence != null) "Read from page ${last + 1}" else "No text from here on", style = MaterialTheme.typography.titleSmall, color = palette.page)
-            }
-            Box(Modifier.bounce(0.88f, !printing) {
-                printing = true
-                scope.launch {
-                    try {
-                        val picture = src.forPrint(last, doc.content.paras, marks.highlights, inks.map { it.toArgb() }) ?: error("page not rendered")
-                        val title = Library.books.value.find { it.id == id }?.title ?: "Document"
-                        PrintHelper(ctx).apply { scaleMode = PrintHelper.SCALE_MODE_FIT }.printBitmap("$title - page ${last + 1}", picture)
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Throwable) {
-                        Log.w("Reader", "Page not printed", e)
-                        Toast.makeText(ctx, "This page couldn't be printed.", Toast.LENGTH_SHORT).show()
-                    } finally { printing = false }
+            Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f, fill = false).padding(8.dp).bounce(enabled = sentence != null) { sentence?.let { shown = last; Player.seekTo(it, play = true) }; selected = null }
+                    .clip(CircleShape).background(palette.ink).padding(start = 16.dp, end = 22.dp, top = 13.dp, bottom = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (sentence != null) Ico(R.drawable.ic_play, null, Modifier.padding(end = 6.dp).size(20.dp), palette.page)
+                    Text(if (sentence != null) "Read from page ${last + 1}" else "No text from here on", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleSmall, color = palette.page)
                 }
-            }.clip(CircleShape).background(palette.ink).size(48.dp), Alignment.Center) {
-                if (printing) CircularProgressIndicator(Modifier.size(22.dp), palette.page, 2.dp)
-                else Ico(R.drawable.ic_print, "Print page ${last + 1}", Modifier.size(22.dp), palette.page)
+                Box(Modifier.bounce(0.88f, !printing) {
+                    printing = true
+                    scope.launch {
+                        try {
+                            val picture = src.forPrint(last, content, marks.highlights, inks.map { it.toArgb() }) ?: error("page not rendered")
+                            val title = Library.books.value.find { it.id == id }?.title ?: "Document"
+                            PrintHelper(ctx).apply { scaleMode = PrintHelper.SCALE_MODE_FIT }.printBitmap("$title - page ${last + 1}", picture)
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Throwable) {
+                            Log.w("Reader", "Page not printed", e)
+                            Toast.makeText(ctx, "This page couldn't be printed.", Toast.LENGTH_SHORT).show()
+                        } finally { printing = false }
+                    }
+                }.clip(CircleShape).background(palette.ink).size(48.dp), Alignment.Center) {
+                    if (printing) CircularProgressIndicator(Modifier.size(22.dp), palette.page, 2.dp)
+                    else Ico(R.drawable.ic_print, "Print page ${last + 1}", Modifier.size(22.dp), palette.page)
+                }
+                // A document keeps at least one page.
+                if (count > 1) Box(Modifier.padding(start = 8.dp).bounce(0.88f, !changing) { deleting = last }.clip(CircleShape).background(palette.ink).size(48.dp), Alignment.Center) {
+                    if (changing && editing == null) CircularProgressIndicator(Modifier.size(22.dp), palette.page, 2.dp)
+                    else Ico(R.drawable.ic_delete, "Delete page ${last + 1}", Modifier.size(22.dp), palette.page)
+                }
             }
+        }
+        deleting?.let { i ->
+            AlertDialog({ deleting = null }, title = { Text("Delete page ${i + 1}?") },
+                text = { Text("The page, its text and its highlights will be removed from your library's copy. The original file isn't affected.") },
+                confirmButton = { TextButton({
+                    deleting = null
+                    change("This page couldn't be deleted.", { selected = null }) { src.remove(i, content) }
+                }) { Text("Delete") } },
+                dismissButton = { TextButton({ deleting = null }) { Text("Cancel") } })
+        }
+        editing?.let { i ->
+            PageEditor(i, changing, { src.paragraphs(i, content) }, { editing = null }) { text ->
+                change("Your changes couldn't be saved.", { editing = null }) {
+                    src.edit(i, content, text.split('\n').map(TextProcessing::squash).filter { it.isNotEmpty() })
+                }
             }
         }
     }
+}
+
+/** The text of one page, to be changed. Every line that ends with a return is a paragraph. */
+@Composable
+private fun PageEditor(page: Int, saving: Boolean, load: suspend () -> List<String>, onClose: () -> Unit, onSave: (String) -> Unit) {
+    var before by rememberSaveable { mutableStateOf<String?>(null) }
+    var field by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    var failed by remember { mutableStateOf(false) }
+    var leaving by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (before == null) try { load().joinToString("\n\n").let { field = TextFieldValue(it); before = it } }
+        catch (e: CancellationException) { throw e }
+        catch (e: Throwable) { Log.w("Reader", "Page text not read", e); failed = true }
+    }
+    val changed = before != null && field.text != before
+    val close = { if (saving) Unit else if (changed) leaving = true else onClose() }
+    Dialog(close, DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 28.sp, color = palette.ink)
+        Column(Modifier.fillMaxSize().background(palette.page).safeDrawingPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                RoundButton(R.drawable.ic_close, "Cancel", onClick = close)
+                Text("Page ${page + 1}", Modifier.weight(1f).padding(horizontal = 14.dp), style = MaterialTheme.typography.titleMedium, color = palette.ink)
+                if (saving) CircularProgressIndicator(Modifier.padding(end = 16.dp).size(24.dp), palette.ink, 2.dp)
+                else if (changed) Pill(selected = true, onClick = { onSave(field.text) }) { Text("Save", style = MaterialTheme.typography.titleSmall, color = palette.page) }
+            }
+            if (before == null) Box(Modifier.fillMaxSize(), Alignment.Center) {
+                if (failed) Text("The text of this page couldn't be read.", style = style, color = palette.muted)
+                else CircularProgressIndicator(Modifier.size(32.dp), palette.ink, 2.5.dp)
+            } else BasicTextField(field, { field = it }, Modifier.fillMaxWidth().weight(1f).padding(horizontal = 24.dp), enabled = !saving, textStyle = style,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences), cursorBrush = SolidColor(palette.ink), decorationBox = { inner ->
+                    if (field.text.isEmpty()) Text("This page has no text. Write some here.", style = style, color = palette.muted)
+                    inner()
+                })
+        }
+    }
+    if (leaving) AlertDialog({ leaving = false }, title = { Text("Discard your changes?") },
+        confirmButton = { TextButton({ leaving = false; onClose() }) { Text("Discard") } },
+        dismissButton = { TextButton({ leaving = false }) { Text("Keep editing") } })
 }

@@ -137,11 +137,20 @@ object Library {
         }
     }
 
+    private fun read(o: JSONObject): Content {
+        val ps = o.getJSONArray("paras"); val cs = o.getJSONArray("chapters")
+        val patches = o.optJSONObject("patches")
+        return Content(List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } },
+            List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } },
+            o.optJSONArray("pages")?.let { a -> List(a.length()) { a.getInt(it) } },
+            patches?.keys()?.asSequence()?.associate { k -> k.toInt() to patches.getJSONArray(k).let { a -> List(a.length()) { Patch.decode(a.getJSONObject(it)) } } }.orEmpty())
+    }
+
     fun load(book: Book): Doc {
         val o = JSONObject(File(dir(book.id), "content.json").readText())
-        val ps = o.getJSONArray("paras"); val cs = o.getJSONArray("chapters")
-        val paras = List(ps.length()) { i -> ps.getJSONArray(i).let { Para(it.getString(0), it.getInt(1), it.getInt(2) == 1) } }
-        var chapters = List(cs.length()) { i -> cs.getJSONArray(i).let { Chapter(it.getString(0), it.getInt(1)) } }
+        val content = read(o)
+        val paras = content.paras
+        var chapters = content.chapters
         // Books added by an older version may lack chapters that were nested in the PDF's contents list.
         if (book.kind == "PDF" && o.optInt("version") < CONTENT_VERSION) runCatching {
             Importer.chapters(app, pdf(book.id), paras).let { if (it.isNotEmpty()) chapters = it }
@@ -153,7 +162,18 @@ object Library {
                 .getOrElse { android.util.Log.w("Library", "Marks not readable", it); Marks() }
             marks.update { if (book.id in it) it else it + (book.id to read) }
         }
-        return Doc(Content(paras, TextProcessing.bestChapters(chapters, paras)), book.lang)
+        return Doc(content.copy(chapters = TextProcessing.bestChapters(chapters, paras)), book.lang)
+    }
+
+    /** Saves a document whose page was edited or deleted; its marks move along with the text. */
+    fun save(id: String, change: PageChange): Doc {
+        val book = books.value.find { it.id == id } ?: error("not in the library")
+        // The chapters on screen may have been worked out from the text, so start again from the saved ones.
+        val before = read(JSONObject(File(dir(id), "content.json").readText()))
+        val content = change.content.copy(chapters = change.rewrite.chapters(before.chapters, before.paras))
+        replace(id, "content", encode(content))
+        mark(id, change.rewrite::marks)
+        return Doc(content.copy(chapters = TextProcessing.bestChapters(content.chapters, content.paras)), book.lang)
     }
 
     fun change(id: String, edit: (Book) -> Book) {
@@ -177,6 +197,8 @@ object Library {
         .put("paras", JSONArray().apply { c.paras.forEach { put(JSONArray().put(it.text).put(it.page).put(if (it.heading) 1 else 0)) } })
         .put("chapters", JSONArray().apply { c.chapters.forEach { put(JSONArray().put(it.title).put(it.para)) } })
         .put("version", CONTENT_VERSION)
+        .put("pages", c.pages?.let { JSONArray(it) })
+        .put("patches", if (c.patches.isEmpty()) null else JSONObject().apply { c.patches.forEach { (page, l) -> put("$page", JSONArray().apply { l.forEach { put(it.encode()) } }) } })
         .toString()
 
     /** Encoded paragraphs without the chapters, which may be found differently by another version. */

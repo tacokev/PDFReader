@@ -50,19 +50,59 @@ class DeviceTest {
         val at = paras[p].text.indexOf("calm")
         val source = PdfSource(ctx, File(dir, "source.pdf"))
         try {
-            val (color, box) = source.highlights(0, paras, listOf(Highlight(p, at, at + 4, 1))).single()
+            val (color, box) = source.highlights(0, Content(paras), listOf(Highlight(p, at, at + 4, 1))).single()
             assertEquals(1, color)
             val paint = Paint().apply { textSize = 24f }
             val left = 60 + paint.measureText("The river was "); val right = left + paint.measureText("calm")
             assertEquals(left / 595, box.left, 0.008f); assertEquals(right / 595, box.right, 0.008f)
             assertTrue("$box", box.top in 0.11f..0.125f && box.bottom in 0.14f..0.152f)
-            val print = source.forPrint(0, paras, listOf(Highlight(p, at, at + 4, 0)), listOf(Color.YELLOW))!!
+            val print = source.forPrint(0, Content(paras), listOf(Highlight(p, at, at + 4, 0)), listOf(Color.YELLOW))!!
             fun yellow(x: Float) = print.getPixel((x * print.width).toInt(), ((box.top + 0.002f) * print.height).toInt()) == Color.YELLOW
             assertTrue(yellow((box.left + box.right) / 2)); assertTrue(!yellow(box.left - 0.02f)); assertTrue(!yellow(box.right + 0.02f))
         } finally { source.close() }
     }
     @Test fun highlightsTextPdf() = highlightsWord(false)
     @Test fun highlightsScannedPdf() = highlightsWord(true)
+
+    /** Edited text must take the old text's place on the page, and be found there again. */
+    private fun edits(scanned: Boolean) = runBlocking {
+        val f = pdf(scanned)
+        val before = Importer.fromUri(ctx, Uri.fromFile(f), dir) {}.content
+        val source = PdfSource(ctx, File(dir, "source.pdf"))
+        try {
+            val lines = source.paragraphs(0, before)
+            assertEquals(before.paras.map { it.text }, lines)
+            assertEquals(null, source.edit(0, before, lines))
+            val change = source.edit(0, before, lines.map { it.replace("calm", "wild and cold") })!!
+            assertTrue(change.drawn)
+            val after = change.content
+            assertTrue(after.paras.any { "wild and cold that" in it.text })
+            val patch = after.patches.getValue(0).single()
+            assertEquals(patch, Patch.decode(org.json.JSONObject(patch.encode().toString())))
+            assertEquals(source.paragraphs(0, after), after.paras.map { it.text })
+            val picture = source.page(0, 1600, after.patches.getValue(0))!!
+            val seen = Importer.ocrLetters(picture).letters
+            assertTrue(seen, "Theriverwaswildandcoldthatmorning" in seen && "calm" !in seen && "Nobodyspokeforanhour" in seen)
+            // The letters keep their size when there is room, and nothing of the old text shows around the new.
+            if (!scanned) assertEquals(24f / 595, patch.size, 0.002f)
+            val bare = source.edit(0, before, emptyList())!!.content
+            assertTrue(bare.paras.isEmpty())
+            val blank = source.page(0, 1200, bare.patches.getValue(0))!!
+            val pixels = IntArray(blank.width * blank.height).also { blank.getPixels(it, 0, blank.width, 0, 0, blank.width, blank.height) }
+            assertEquals(0, pixels.count { Color.luminance(it) < 0.9f })
+            // A highlight on a new word covers that word.
+            val p = after.paras.indexOfFirst { "wild" in it.text }; val at = after.paras[p].text.indexOf("wild")
+            val box = source.highlights(0, after, listOf(Highlight(p, at, at + 4, 0))).single().second
+            val word = Importer.ocrLetters(picture).let { t -> t.boxes.subList(t.letters.indexOf("wild"), t.letters.indexOf("wild") + 4).reduce(Box::with) }
+            assertEquals(word.left, box.left, 0.01f); assertEquals(word.right, box.right, 0.01f)
+            assertTrue("$word $box", box.top <= word.top + 0.004f && box.bottom >= word.bottom - 0.004f)
+            // Editing it again starts from the new text.
+            val again = source.edit(0, after, source.paragraphs(0, after).map { it.replace("wild and cold", "still") })!!.content
+            assertTrue("Theriverwasstillthatmorning" in Importer.ocrLetters(source.page(0, 1600, again.patches.getValue(0))!!).letters)
+        } finally { source.close() }
+    }
+    @Test fun editsTextPdf() = edits(false)
+    @Test fun editsScannedPdf() = edits(true)
 
     @Test fun voiceProducesAudioInManyLanguages() = runBlocking {
         VoiceModel.init(ctx)

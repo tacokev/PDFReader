@@ -7,8 +7,11 @@ data class Box(val left: Float, val top: Float, val right: Float, val bottom: Fl
     fun with(b: Box) = Box(minOf(left, b.left), minOf(top, b.top), maxOf(right, b.right), maxOf(bottom, b.bottom))
 }
 
-/** The letters and digits of a page in reading order, and where each one is. */
-class PageText(val letters: String, val boxes: List<Box>)
+/**
+ * The letters and digits of a page in reading order, where each one is, and its style if known (see [PageInk]).
+ * [others] are punctuation marks, each with the number of letters before it.
+ */
+class PageText(val letters: String, val boxes: List<Box>, val others: List<Pair<Int, Box>> = emptyList(), val styles: List<Int> = emptyList())
 
 /** Finds paragraphs back on the PDF pages they came from. Only letters are compared, as spacing and hyphens change on import. */
 class PageMatcher(private val paras: List<Para>, private val pageLetters: (Int) -> String) {
@@ -59,10 +62,42 @@ class PageMatcher(private val paras: List<Para>, private val pageLetters: (Int) 
         var from = 0
         for (p in paras[para].page until page) {
             if (from >= letters.length) break
-            val n = longest(letters, from, pageLetters(p), 0, last = p == paras[para].page).second
-            if (n >= 2) from += n
+            val text = pageLetters(p)
+            var (at, n) = longest(letters, from, text, 0, last = p == paras[para].page)
+            if (n < 2) continue
+            from += n
+            // As in [pieces], something left out may stand in between.
+            while (from < letters.length) {
+                val next = longest(letters, from, text, at + n)
+                if (next.second < ENOUGH) break
+                at = next.first; n = next.second; from += n
+            }
         }
         return from
+    }
+
+    /** The character of a paragraph that comes first on [page], or its length if it doesn't reach that page. */
+    private fun startOn(para: Int, page: Int): Int {
+        val text = paras[para].text
+        val (letters, source) = letters(text)
+        val from = readBefore(para, page)
+        if (from >= letters.length || !pageLetters(page).contains(letters.substring(from, minOf(from + ENOUGH, letters.length)))) return text.length
+        var at = source[from]
+        // An opening quote or bracket goes with its word.
+        while (at > 0 && !text[at - 1].isWhitespace() && !text[at - 1].isLetterOrDigit()) at--
+        return at
+    }
+
+    /** The text on [page], paragraph by paragraph. */
+    fun parts(page: Int): List<Part> {
+        val range = candidates(page)
+        return range.mapNotNull { p ->
+            val text = paras[p].text
+            val start = if (paras[p].page < page) startOn(p, page) else 0
+            var end = if (p == range.last) startOn(p, page + 1) else text.length
+            while (end > start && text[end - 1].isWhitespace()) end--
+            if (end > start) Part(p, start, end) else null
+        }
     }
 
     companion object {

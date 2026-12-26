@@ -5,7 +5,8 @@ import java.util.Locale
 
 data class Para(val text: String, val page: Int = 0, val heading: Boolean = false)
 data class Chapter(val title: String, val para: Int)
-data class Content(val paras: List<Para>, val chapters: List<Chapter> = emptyList())
+/** [pages] lists the PDF's pages that are still shown, or is null for all of them; [patches] is new text by PDF page. */
+data class Content(val paras: List<Para>, val chapters: List<Chapter> = emptyList(), val pages: List<Int>? = null, val patches: Map<Int, List<Patch>> = emptyMap())
 
 /** An entry of a PDF's own contents list; [page] is -1 when it leads nowhere. */
 class OutlineEntry(val title: String, val page: Int, val children: List<OutlineEntry> = emptyList())

@@ -227,12 +227,18 @@ object Importer {
     fun ocrLetters(bmp: Bitmap): PageText {
         val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
-            val letters = StringBuilder(); val boxes = ArrayList<Box>()
+            val letters = StringBuilder(); val boxes = ArrayList<Box>(); val others = ArrayList<Pair<Int, Box>>()
             for (block in Tasks.await(client.process(InputImage.fromBitmap(bmp, 0))).textBlocks) for (line in block.lines) for (word in line.elements) {
                 val r = word.boundingBox ?: continue
                 val w = bmp.width.toFloat(); val h = bmp.height.toFloat()
                 val text = PageMatcher.plain(word.text)
                 val symbols = word.symbols.flatMap { s -> PageMatcher.plain(s.text).map { it to s.boundingBox } }
+                var n = letters.length
+                for (s in word.symbols) {
+                    val plain = PageMatcher.plain(s.text)
+                    if (plain.isEmpty()) s.boundingBox?.let { others += minOf(n, letters.length + text.length) to Box(it.left / w, it.top / h, it.right / w, it.bottom / h) }
+                    n += plain.length
+                }
                 letters.append(text)
                 val exact = symbols.map { it.first }.joinToString("") == text
                 // The word's own height keeps the marking even along a line.
@@ -241,7 +247,7 @@ object Importer {
                     boxes += Box(x.left / w, r.top / h, x.right / w, r.bottom / h)
                 }
             }
-            return PageText(letters.toString(), boxes)
+            return PageText(letters.toString(), boxes, others)
         } finally { client.close() }
     }
 

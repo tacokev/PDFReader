@@ -7,6 +7,7 @@ An Android app that reads documents aloud with voices that run entirely on the p
 - **Reading:** sentence and word highlighting; start from any sentence, chapter or PDF page
 - **Marks:** bookmark the sentence being read; press and hold text to highlight it in one of four colours, also shown on the PDF's own pages
 - **Print:** print a PDF page with its highlights
+- **Edit:** delete PDF pages, or change the text of a page; what you write is shown on the page and read aloud (the original file isn't changed)
 - **Playback:** 0.5–3x speed, sleep timer, background playback, lock screen controls
 - **Save audio:** save a whole document or the current chapter as an `.m4a` file in `Music/PDF Reader`, to play in any app
 - **Updates:** checks this repository's releases once a day (can be turned off in Settings) and installs new versions from inside the app

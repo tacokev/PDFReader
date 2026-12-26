@@ -146,6 +146,17 @@ object Player {
         if (state.value.playing) start(target) else if (play) play()
     }
 
+    /** Carries on from [sentence] of the document's new text. */
+    fun replace(id: String, doc: Doc, sentence: Int) {
+        Library.change(id) { it.copy(sentence = sentence, sentenceCount = doc.sentences.size) }
+        if (state.value.bookId != id) return
+        stopJob()
+        fraction.value = 0f
+        if (doc.sentences.isEmpty()) pause()
+        state.update { it.copy(doc = doc, sentence = sentence) }
+        if (state.value.playing) start(sentence)
+    }
+
     fun skip(by: Int) = seekTo(state.value.sentence + by)
 
     fun setSpeed(speed: Float) {
